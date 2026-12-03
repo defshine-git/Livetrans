@@ -885,26 +885,26 @@ const DEFAULT_SETTINGS = Object.freeze({
   DEFAULT_CUSTOM_LANGS: Object.freeze(['ja', 'en', 'hi', 'ur', 'bn']),
   GEMINI_TEXT_MODELS: Object.freeze([
     'gemini-3.5-flash-lite',
-    'gemini-2.5-flash',
+    'gemini-3.8-flash',
     'gemini-2.0-flash',
     'gemini-1.5-flash'
   ]),
   GEMINI_SUMMARY_MODELS: Object.freeze([
     'gemini-4-hydrogen',
-    'gemini-2.5-flash'
+    'gemini-3.8-flash'
   ]),
   GEMINI_SUMMARY_NEON_MODELS: Object.freeze([
     'gemini-4-neon',
     'gemini-4-hydrogen',
-    'gemini-2.5-flash'
+    'gemini-3.8-flash'
   ]),
   GEMINI_SUMMARY_LIVE_MODELS: Object.freeze([
     'gemini-4-hydrogen',
-    'gemini-2.5-flash'
+    'gemini-3.8-flash'
   ]),
   GEMINI_CHAT_MODELS: Object.freeze([
     'gemini-4-hydrogen',
-    'gemini-2.5-flash'
+    'gemini-3.8-flash'
   ]),
   SUMMARY_THINKING_LEVEL: 'medium',
   CHAT_THINKING_LEVEL: 'xhigh',
@@ -1826,7 +1826,6 @@ class ConfigManager {
     TRANSLATION_PROMPT_OPEN: 'glt_translation_prompt_open',
     CONTEXT_WINDOW: 'glt_context_window',
     SUMMARY_MODE: 'glt_summary_mode',
-    MINUTES_MODEL: 'glt_minutes_model',
     SUMMARY_RANGE: 'glt_summary_range',
     SUMMARY_CUSTOM_MIN: 'glt_summary_custom_min',
     MINUTES_TEMPLATES: 'glt_minutes_templates',
@@ -5213,7 +5212,7 @@ class App {
     this.advancedPanelOpen = ConfigManager.get(K.ADVANCED_OPEN, 'false') === 'true';
 
     this.summaryMode = ConfigManager.get(K.SUMMARY_MODE, 'live-check') === 'minutes' ? 'minutes' : 'live-check';
-    this.minutesModel = ConfigManager.get(K.MINUTES_MODEL, 'hydrogen') === 'neon' ? 'neon' : 'hydrogen';
+    this.minutesModel = 'hydrogen';
     this.minutesPromptOpen = ConfigManager.get(K.MINUTES_PROMPT_OPEN, 'false') === 'true';
 
     let loadedTemplates = null;
@@ -5672,8 +5671,7 @@ class App {
 
     this.elSelectMinutesModel?.addEventListener('change', (e) => {
       this.minutesModel = e.target.value === 'neon' ? 'neon' : 'hydrogen';
-      ConfigManager.set(K.MINUTES_MODEL, this.minutesModel);
-      const label = this.minutesModel === 'neon' ? 'Gemini 4 Neon (高精度・高単価)' : 'Gemini 4 Hydrogen (標準・低コスト)';
+      const label = this.minutesModel === 'neon' ? 'Gemini 4 Neon (高精度・高単価 / 今回のみ)' : 'Gemini 4 Hydrogen (標準・低コスト)';
       this.log('info', `議事録用サマリーモデル変更: ${label}`);
       this.showToast(`議事録用モデルを「${label}」に設定しました。`, 'info');
     });
