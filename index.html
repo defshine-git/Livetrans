@@ -305,7 +305,7 @@
               <span class="summary-bar-title">📝 会話サマリー</span>
               <div id="summary-mode-toggle" class="summary-mode-toggle" role="group" aria-label="サマリーモード切替">
                 <button type="button" id="btn-summary-mode-check" class="summary-mode-btn is-active" data-summary-mode="live-check" title="打ち合わせ進行中に聞き漏らしや誤解がないか Gemini 4 Hydrogen (medium) で迅速にチェックします">⚡ 進行中チェック</button>
-                <button type="button" id="btn-summary-mode-minutes" class="summary-mode-btn" data-summary-mode="minutes" title="打ち合わせ後の振り返り・議事録用サマリーを Gemini 4 Neon (medium) で高精度に作成します">📋 議事録用</button>
+                <button type="button" id="btn-summary-mode-minutes" class="summary-mode-btn" data-summary-mode="minutes" title="打ち合わせ後の振り返り・議事録用サマリーを作成します（標準: Gemini 4 Hydrogen / 切替で Neon も選択可）">📋 議事録用</button>
               </div>
               <div class="summary-range-group">
                 <label for="select-summary-range" class="control-label">対象範囲:</label>
@@ -325,6 +325,10 @@
                 </span>
               </div>
               <div id="minutes-controls-inline" class="minutes-controls-inline" style="display: none;">
+                <select id="select-minutes-model" class="select-input select-sm" title="議事録用サマリーのAIモデル（標準は低コストな Hydrogen、重要な会議のみ Neon を選択）">
+                  <option value="hydrogen" selected>Hydrogen (標準・低コスト)</option>
+                  <option value="neon">Neon (高精度・高単価)</option>
+                </select>
                 <select id="select-minutes-template" class="select-input select-sm minutes-template-select" title="事前登録された議事録用プロンプトを選択"></select>
                 <button type="button" id="btn-toggle-minutes-prompt" class="btn btn-sm btn-outline" aria-expanded="false" title="議事録用プロンプトの手入力調整・事前登録管理を開く">✏️ プロンプト調整・登録</button>
               </div>

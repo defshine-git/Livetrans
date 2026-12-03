@@ -890,6 +890,10 @@ const DEFAULT_SETTINGS = Object.freeze({
     'gemini-1.5-flash'
   ]),
   GEMINI_SUMMARY_MODELS: Object.freeze([
+    'gemini-4-hydrogen',
+    'gemini-2.5-flash'
+  ]),
+  GEMINI_SUMMARY_NEON_MODELS: Object.freeze([
     'gemini-4-neon',
     'gemini-4-hydrogen',
     'gemini-2.5-flash'
@@ -1822,6 +1826,7 @@ class ConfigManager {
     TRANSLATION_PROMPT_OPEN: 'glt_translation_prompt_open',
     CONTEXT_WINDOW: 'glt_context_window',
     SUMMARY_MODE: 'glt_summary_mode',
+    MINUTES_MODEL: 'glt_minutes_model',
     SUMMARY_RANGE: 'glt_summary_range',
     SUMMARY_CUSTOM_MIN: 'glt_summary_custom_min',
     MINUTES_TEMPLATES: 'glt_minutes_templates',
@@ -4047,6 +4052,7 @@ class SummaryService {
     category,
     customPrompt,
     summaryMode = 'live-check',
+    minutesModel = 'hydrogen',
     minutesPrompt = '',
     apiKey
   }) {
@@ -4119,10 +4125,13 @@ class SummaryService {
       commonQualityRules +
       `【会話ログ（時系列順・原文のみ・ヘッダ=時刻/言語のみ）】\n${transcriptText}`;
 
-    const targetModels = isMinutesMode
-      ? DEFAULT_SETTINGS.GEMINI_SUMMARY_MODELS
-      : DEFAULT_SETTINGS.GEMINI_SUMMARY_LIVE_MODELS;
-    const targetCacheKey = isMinutesMode ? 'summary-minutes' : 'summary-live';
+    const useNeon = isMinutesMode && minutesModel === 'neon';
+    const targetModels = useNeon
+      ? DEFAULT_SETTINGS.GEMINI_SUMMARY_NEON_MODELS
+      : (isMinutesMode ? DEFAULT_SETTINGS.GEMINI_SUMMARY_MODELS : DEFAULT_SETTINGS.GEMINI_SUMMARY_LIVE_MODELS);
+    const targetCacheKey = useNeon
+      ? 'summary-minutes-neon'
+      : (isMinutesMode ? 'summary-minutes' : 'summary-live');
 
     const res = await this.textClient.generateText({
       apiKey,
@@ -4876,6 +4885,7 @@ class App {
 
     // v3.3.0+ UX & v3.4.0/v3.5.0 Summary & AI Chat state
     this.summaryMode = 'live-check';
+    this.minutesModel = 'hydrogen';
     this.minutesTemplates = [];
     this.activeMinutesTemplateId = '';
     this.minutesCustomPrompt = '';
@@ -5059,6 +5069,7 @@ class App {
     this.elSummaryCustomWrapper = byId('summary-custom-wrapper');
     this.elInputSummaryCustomMin = byId('input-summary-custom-min');
     this.elMinutesControlsInline = byId('minutes-controls-inline');
+    this.elSelectMinutesModel = byId('select-minutes-model');
     this.elSelectMinutesTemplate = byId('select-minutes-template');
     this.elBtnToggleMinutesPrompt = byId('btn-toggle-minutes-prompt');
     this.elMinutesPromptPanel = byId('minutes-prompt-panel');
@@ -5202,6 +5213,7 @@ class App {
     this.advancedPanelOpen = ConfigManager.get(K.ADVANCED_OPEN, 'false') === 'true';
 
     this.summaryMode = ConfigManager.get(K.SUMMARY_MODE, 'live-check') === 'minutes' ? 'minutes' : 'live-check';
+    this.minutesModel = ConfigManager.get(K.MINUTES_MODEL, 'hydrogen') === 'neon' ? 'neon' : 'hydrogen';
     this.minutesPromptOpen = ConfigManager.get(K.MINUTES_PROMPT_OPEN, 'false') === 'true';
 
     let loadedTemplates = null;
@@ -5347,6 +5359,7 @@ class App {
     if (this.elInputMinutesPrompt) {
       this.elInputMinutesPrompt.value = this.minutesCustomPrompt;
     }
+    if (this.elSelectMinutesModel) this.elSelectMinutesModel.value = this.minutesModel;
     if (this.elSelectSummaryRange) this.elSelectSummaryRange.value = this.summaryRange;
     if (this.elInputSummaryCustomMin) this.elInputSummaryCustomMin.value = String(this.summaryCustomMin);
     this._syncSummaryModeUI();
@@ -5656,6 +5669,14 @@ class App {
 
     this.elBtnSummaryModeCheck?.addEventListener('click', () => switchSummaryMode('live-check'));
     this.elBtnSummaryModeMinutes?.addEventListener('click', () => switchSummaryMode('minutes'));
+
+    this.elSelectMinutesModel?.addEventListener('change', (e) => {
+      this.minutesModel = e.target.value === 'neon' ? 'neon' : 'hydrogen';
+      ConfigManager.set(K.MINUTES_MODEL, this.minutesModel);
+      const label = this.minutesModel === 'neon' ? 'Gemini 4 Neon (高精度・高単価)' : 'Gemini 4 Hydrogen (標準・低コスト)';
+      this.log('info', `議事録用サマリーモデル変更: ${label}`);
+      this.showToast(`議事録用モデルを「${label}」に設定しました。`, 'info');
+    });
 
     this.elSelectMinutesTemplate?.addEventListener('change', (e) => {
       const tpl = this._selectMinutesTemplate(e.target.value, { syncPrompt: true });
@@ -6905,6 +6926,7 @@ class App {
         category: this.category,
         customPrompt: this.translationCustomPrompt,
         summaryMode: effectiveMode,
+        minutesModel: this.minutesModel,
         minutesPrompt: this.minutesCustomPrompt,
         apiKey: this.apiKey
       });
