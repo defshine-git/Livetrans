@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>Multilingual Transcriber - 多言語音声認識・文脈翻訳システム</title>
   <meta name="description" content="Gemini Live API (日英最優先＋ヒンディー/ウルドゥー雑談補足・85+多言語自動認識) および Web Speech API に対応した音声認識・長文文脈翻訳・任意範囲サマリーWebアプリ">
-  <link rel="stylesheet" href="style.css?v=3.6.0">
+  <link rel="stylesheet" href="style.css?v=3.7.0">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚓</text></svg>">
 </head>
 <body>
@@ -224,10 +224,6 @@
                   <input type="radio" name="doc-save-mode" value="existing">
                   既存ドキュメントに同期更新
                 </label>
-                <label class="checkbox-label doc-summary-check" title="Googleドキュメント保存時、表示中または最新のサマリーを冒頭に出力します（未出力時は自動生成して添付・旧GAS環境でも自動互換出力）">
-                  <input type="checkbox" id="check-include-summary" checked>
-                  最新サマリーも冒頭に添付
-                </label>
               </div>
               <div class="doc-input-wrapper">
                 <input type="text" id="input-doc-title" class="text-input" placeholder="ドキュメント名 (空欄で日時自動付与)">
@@ -338,7 +334,22 @@
               <button id="btn-generate-summary" type="button" class="btn btn-primary btn-sm summary-gen-btn" title="選択したモード・さかのぼり範囲の会話を日本語でサマリー出力 (Alt+S)">
                 ✨ サマリー出力
               </button>
+              <button id="btn-export-summaries-md" type="button" class="btn btn-outline btn-sm summary-export-btn" title="作成した全てのサマリーを文字起こしとは別にMarkdown (.md) でダウンロード">
+                📥 全サマリー (.md)
+              </button>
+              <button id="btn-save-summaries-docs" type="button" class="btn btn-success btn-sm summary-export-btn" title="作成した全てのサマリーを文字起こしとは別のGoogleドキュメントに保存">
+                💾 <span id="btn-save-summaries-docs-text">全サマリーをDocs保存</span>
+                <span id="summary-count-badge" class="badge-count" style="display: none;">0</span>
+              </button>
             </div>
+          </div>
+
+          <div id="saved-summary-doc-banner" class="saved-doc-banner summary-saved-doc-banner" style="display: none;">
+            <span class="doc-banner-icon">✅</span>
+            <span class="doc-banner-text">サマリー保存完了: </span>
+            <a id="saved-summary-doc-link" href="#" target="_blank" rel="noopener noreferrer" class="doc-banner-link">📄 サマリードキュメントを開く ↗</a>
+            <span id="saved-summary-folder-sep" class="saved-folder-sep" style="display: none;">|</span>
+            <a id="saved-summary-folder-link" href="#" target="_blank" rel="noopener noreferrer" class="doc-banner-link" style="display: none;">📁 保存先フォルダ ↗</a>
           </div>
 
           <!-- Minutes Summary Custom & Pre-registered Prompt Panel -->
@@ -453,7 +464,7 @@
             <div id="export-menu" class="export-menu">
               <button id="btn-export-toggle" type="button" class="btn btn-sm btn-ghost" title="GAS不要でローカルにファイル保存" aria-haspopup="true" aria-expanded="false">📥 ファイル保存 ▾</button>
               <div class="export-dropdown" role="menu">
-                <button type="button" class="export-item" data-export="md" role="menuitem">📝 Markdown (.md)<small>サマリー込み・議事録向け</small></button>
+                <button type="button" class="export-item" data-export="md" role="menuitem">📝 Markdown (.md)<small>対訳タイムライン表形式</small></button>
                 <button type="button" class="export-item" data-export="csv" role="menuitem">📊 CSV (.csv)<small>Excelでそのまま開ける形式</small></button>
                 <button type="button" class="export-item" data-export="txt" role="menuitem">📄 テキスト (.txt)<small>シンプルな時系列テキスト</small></button>
               </div>
@@ -508,7 +519,7 @@
         </div>
         <div id="diag-log-container" class="diag-log-box" style="display: none;">
           <div id="diag-log" class="diag-log-content">
-            <div class="log-line log-info">[準備完了] アプリケーションが初期化されました (v3.6.0 - サマリー原文入力分離・時刻/言語ヘッダ最適化・設定画面プロファイル整理版)。</div>
+            <div class="log-line log-info">[準備完了] アプリケーションが初期化されました (v3.7.0 - 全サマリー独立出力［MD/Googleドキュメント］・サマリーヘッダ強化・文字起こし分離版)。</div>
           </div>
         </div>
       </section>
@@ -708,6 +719,6 @@
     <div id="toast-container" class="toast-container"></div>
   </div>
 
-  <script src="app.js?v=3.6.0"></script>
+  <script src="app.js?v=3.7.0"></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 /**
  * code.gs - Google Apps Script Backend for Gemini Live Multilingual Transcriber
- * Version: 3.6.0 (Original-Only Summary + Time/Lang Header Alignment + Settings Modal Profile)
+ * Version: 3.7.0 (Separate Multi-Summary Docs Export + Transcript Separation + Multilingual Backend)
  * 
  * 主な機能:
  * 1. doPost(e): 翻訳ログ保存 (action: 'save' / 'saveToGoogleDoc') および 多言語バックアップ翻訳 (action: 'translate')
@@ -89,6 +89,11 @@ function doPost(e) {
     if (action === 'save' || action === 'saveToGoogleDoc') {
       var result = handleSaveTranscript(payload, config);
       return createJsonResponse(result);
+    }
+    // 2.5. サマリー専用ドキュメント保存アクション (saveSummaries: 作成された全サマリーを独立Docsに出力)
+    else if (action === 'saveSummaries') {
+      var sumResult = handleSaveSummaries(payload, config);
+      return createJsonResponse(sumResult);
     } 
     // 3. 多言語バックアップ翻訳API (LanguageApp)
     else if (action === 'translate') {
@@ -155,7 +160,7 @@ function doPost(e) {
         spreadsheetId: config.SPREADSHEET_ID,
         authRequired: !!(config.SECRET_TOKEN && config.SECRET_TOKEN.trim() !== ''),
         authPassed: true,
-        version: '3.6.0',
+        version: '3.7.0',
         timestamp: new Date().toISOString()
       });
     } else {
@@ -179,7 +184,7 @@ function doGet(e) {
   return createJsonResponse({
     status: 'ok',
     service: 'Multilingual Transcriber Backend',
-    version: '3.6.0',
+    version: '3.7.0',
     outputFolderId: config.OUTPUT_FOLDER_ID,
     spreadsheetId: config.SPREADSHEET_ID,
     authEnabled: !!(config.SECRET_TOKEN && config.SECRET_TOKEN.trim() !== ''),
@@ -315,11 +320,6 @@ function handleSaveTranscript(payload, config) {
     metaP.setForegroundColor('#57606a');
     metaP.setFontSize(9.5);
     body.appendHorizontalRule();
-
-    if (payload.summary && payload.summary.markdown && String(payload.summary.markdown).trim() !== '') {
-      appendSummarySectionToDoc_(body, payload.summary);
-      body.appendHorizontalRule();
-    }
   } else {
     // 従来の追記モード (append) が明示指定された場合
     body.appendHorizontalRule();
@@ -399,28 +399,179 @@ function handleSaveTranscript(payload, config) {
     folderName: targetFolderName,
     folderUrl: targetFolderUrl,
     savedCount: records.length,
-    summarySaved: !!((isNew || saveMode === 'sync') && payload.summary && payload.summary.markdown && String(payload.summary.markdown).trim() !== ''),
+    summarySaved: false,
     timestamp: new Date().toISOString()
   };
 }
 
 /**
- * Googleドキュメント冒頭に構造化サマリーセクションを出力する
+ * 作成された全てのサマリーを文字起こしとは別のGoogleドキュメントとして保存・同期する
  */
-function appendSummarySectionToDoc_(body, summary) {
-  var metaParts = [];
-  if (summary.modeLabel) metaParts.push(String(summary.modeLabel));
-  if (summary.rangeLabel) metaParts.push(String(summary.rangeLabel));
-  if (summary.timeSpan) metaParts.push(String(summary.timeSpan));
-  var sumTitle = '📝 会話サマリー' + (metaParts.length > 0 ? ' [' + metaParts.join(' / ') + ']' : '');
+function handleSaveSummaries(payload, config) {
+  var rawDocId = payload.documentId ? String(payload.documentId).trim() : '';
+  var documentId = extractDocumentId(rawDocId);
+  var saveMode = payload.saveMode || 'sync';
 
-  var sumHeadP = body.appendParagraph(sumTitle);
-  sumHeadP.setHeading(DocumentApp.ParagraphHeading.HEADING2);
-  sumHeadP.setForegroundColor('#1b365d');
-  sumHeadP.setSpacingBefore(6);
-  sumHeadP.setSpacingAfter(4);
+  var rawFolderId = payload.folderId || payload.outputFolderId || '';
+  var folderId = extractFolderId(rawFolderId) || config.OUTPUT_FOLDER_ID;
 
-  var lines = String(summary.markdown || '').split(/\r?\n/);
+  var category = payload.category || 'Common';
+  var titlePrefix = (category === 'Common' || category === 'Casual') ? 'Meeting_Summaries_' : 'Audit_Summaries_';
+  var defaultTitle = titlePrefix + Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMMdd_HHmm');
+  var title = (payload.title && String(payload.title).trim() !== '') ? String(payload.title).trim() : defaultTitle;
+
+  var summaries = Array.isArray(payload.summaries) ? payload.summaries : [];
+  if (summaries.length === 0) {
+    return {
+      status: 'error',
+      code: 'NO_SUMMARIES',
+      message: '保存対象のサマリーがありません。'
+    };
+  }
+
+  var doc;
+  var isNew = false;
+
+  if (documentId !== '') {
+    try {
+      doc = DocumentApp.openById(documentId);
+    } catch (openErr) {
+      return {
+        status: 'error',
+        code: 'DOC_NOT_FOUND',
+        message: '指定されたサマリーGoogleドキュメント (ID: ' + documentId + ') を開けませんでした。(' + openErr.message + ')'
+      };
+    }
+  } else {
+    try {
+      doc = DocumentApp.create(title);
+      isNew = true;
+    } catch (createErr) {
+      throw new Error('新規サマリーGoogleドキュメントの作成に失敗しました: ' + createErr.message);
+    }
+  }
+
+  var body = doc.getBody();
+  body.setPageWidth(595.27);
+  body.setPageHeight(841.88);
+  body.setMarginLeft(40);
+  body.setMarginRight(40);
+  body.setMarginTop(40);
+  body.setMarginBottom(40);
+
+  if (isNew || saveMode === 'sync') {
+    if (!isNew) {
+      body.clear();
+      if (payload.title && String(payload.title).trim() !== '') {
+        try { doc.setName(title); } catch (e) {}
+      }
+    }
+
+    var paragraphs = body.getParagraphs();
+    var titleP = (paragraphs && paragraphs.length > 0) ? paragraphs[0] : body.appendParagraph('');
+    titleP.setText(doc.getName() || title);
+    titleP.setHeading(DocumentApp.ParagraphHeading.HEADING1);
+    titleP.setForegroundColor('#1b365d');
+
+    var timeLabel = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm:ss') + ' (JST)';
+    var topMetaStr = '■ 最終更新: ' + timeLabel + '  |  収録サマリー数: 全' + summaries.length + '件（作成順）  |  分野: ' + category;
+    var topMetaP = body.appendParagraph(topMetaStr);
+    topMetaP.setForegroundColor('#57606a');
+    topMetaP.setFontSize(9.5);
+    body.appendHorizontalRule();
+  }
+
+  for (var i = 0; i < summaries.length; i++) {
+    var item = summaries[i] || {};
+    var seqNum = i + 1;
+    var modeLabel = item.modeLabel || (item.mode === 'minutes' ? '議事録用' : '進行中チェック');
+    var modeDetail = modeLabel + (item.templateName ? '（' + item.templateName + '）' : '');
+    var createdLabel = item.generatedDateTime || item.generatedAt || '-';
+    var rangeLabel = item.rangeLabel || '-';
+    var timeSpan = item.timeSpan || '-';
+    var recRangePart = item.recordTimeRange ? '（発話時刻: ' + item.recordTimeRange + '）' : '';
+    var countPart = (typeof item.count === 'number' ? item.count + '件' : '-') + (item.hasPending ? '＋発話中1件' : '');
+    var modelPart = item.model ? (item.model + (item.thinkingLevel ? ' [' + item.thinkingLevel + ']' : '')) : '';
+
+    var sumHeadP = body.appendParagraph(
+      '📝 サマリー #' + seqNum + ' ［' + modeLabel + '］（作成: ' + createdLabel + ' / 対象: ' + rangeLabel + '）'
+    );
+    sumHeadP.setHeading(DocumentApp.ParagraphHeading.HEADING2);
+    sumHeadP.setForegroundColor('#1b365d');
+    sumHeadP.setSpacingBefore(8);
+    sumHeadP.setSpacingAfter(2);
+
+    var metaP1 = body.appendParagraph(
+      '■ 作成日時: ' + createdLabel + '  |  サマリー種別: ' + modeDetail + (modelPart ? '  |  モデル: ' + modelPart : '')
+    );
+    metaP1.setForegroundColor('#57606a');
+    metaP1.setFontSize(9.5);
+    metaP1.setIndentLeft(8);
+    metaP1.setSpacingBefore(0);
+    metaP1.setSpacingAfter(1);
+
+    var metaP2 = body.appendParagraph(
+      '■ 対象文字起こし範囲: ' + rangeLabel + '  |  対象時間帯: ' + timeSpan + recRangePart + '  |  対象発話数: ' + countPart
+    );
+    metaP2.setForegroundColor('#57606a');
+    metaP2.setFontSize(9.5);
+    metaP2.setIndentLeft(8);
+    metaP2.setSpacingBefore(0);
+    metaP2.setSpacingAfter(6);
+
+    appendMarkdownBodyToDoc_(body, item.markdown || '');
+
+    if (i < summaries.length - 1) {
+      body.appendHorizontalRule();
+    }
+  }
+
+  doc.saveAndClose();
+
+  var targetFolderName = 'マイドライブ';
+  var targetFolderUrl = '';
+  if (isNew && folderId && folderId.trim() !== '') {
+    try {
+      var folder = DriveApp.getFolderById(folderId.trim());
+      var file = DriveApp.getFileById(doc.getId());
+      file.moveTo(folder);
+      targetFolderName = folder.getName();
+      targetFolderUrl = folder.getUrl();
+    } catch (folderErr) {
+      console.warn('指定フォルダ (' + folderId + ') へのサマリーファイル移動失敗: ' + folderErr.message);
+    }
+  } else if (!isNew) {
+    try {
+      var existingFile = DriveApp.getFileById(doc.getId());
+      var parents = existingFile.getParents();
+      if (parents.hasNext()) {
+        var parentFolder = parents.next();
+        targetFolderName = parentFolder.getName();
+        targetFolderUrl = parentFolder.getUrl();
+      }
+    } catch (e) {}
+  }
+
+  return {
+    status: 'success',
+    isNew: isNew,
+    saveMode: saveMode,
+    documentId: doc.getId(),
+    documentUrl: doc.getUrl(),
+    documentTitle: doc.getName(),
+    folderId: folderId,
+    folderName: targetFolderName,
+    folderUrl: targetFolderUrl,
+    savedSummaryCount: summaries.length,
+    timestamp: new Date().toISOString()
+  };
+}
+
+/**
+ * Markdown形式のサマリー本文をGoogleドキュメントの見出し・リスト・段落として出力する
+ */
+function appendMarkdownBodyToDoc_(body, markdownText) {
+  var lines = String(markdownText || '').split(/\r?\n/);
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i].trim();
     if (!line || /^---+$/.test(line)) continue;

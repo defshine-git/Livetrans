@@ -854,7 +854,7 @@ global.QRCode = QRCode;
 
 /**
  * app.js - Optimized Frontend Architecture for Multilingual Transcriber
- * Version: 3.6.0 (Original-Only Summary + Time/Lang-Only AI Headers + Settings Recognition Profile)
+ * Version: 3.7.0 (Separate Multi-Summary Export [MD/Docs] + Abolish Auto-Summary Attach + Original-Only Summary)
  *
  * Modules:
  *  1. Constants & Shared Utilities (Multilingual registry, Code-switch detection, Minutes templates, Base64 UTF-8)
@@ -865,8 +865,8 @@ global.QRCode = QRCode;
  *  5. GeminiLiveClient (Tiered EN/JA + HI/UR & 85+ multilingual setup, single `audio` stream, auto-reconnect x5)
  *  6. GeminiTextClient (Shared Gemini REST cascade client with isolated cache, multi-turn & Gemini 4 thinkingLevel support)
  *  7. TranslationService (FIFO queue, multilingual & Hinglish/Urdu code-switching, JA-to-JA polish, prior-context continuity)
- *  8. buildTranscriptContextBlock, SummaryService (Neon minutes / Hydrogen live-check) & TranscriptChatService (Hydrogen xhigh)
- *  9. GasStorageClient (Google Docs single-document sync & GAS multilingual fallback)
+ *  8. buildTranscriptContextBlock, SummaryService (Hydrogen/Neon minutes / Hydrogen live-check) & TranscriptChatService (Hydrogen xhigh)
+ *  9. GasStorageClient (Google Docs transcript & summary sync + GAS multilingual fallback)
  * 10. LongFormUtteranceBuffer (Real-time original display + code-switch-safe chunking + Urdu/RTL punctuation)
  * 11. App (Modular UI controller with concurrency locks, 2-tab AI Assist & DOM bounds)
  */
@@ -874,7 +874,7 @@ global.QRCode = QRCode;
 // ==========================================
 // 1. Constants & Shared Utilities
 // ==========================================
-const APP_VERSION = '3.6.0';
+const APP_VERSION = '3.7.0';
 
 const DEFAULT_SETTINGS = Object.freeze({
   DEFAULT_FOLDER_ID: '15THrUI5WmO-aQIV7Nr5345jZEBOKDb8f',
@@ -1594,9 +1594,9 @@ function buildTranscriptCsv(records = []) {
 }
 
 /**
- * サマリー込みの Markdown 議事録を生成する
+ * 確定翻訳タイムラインのみの Markdown を生成する（サマリーは独立出力へ分離）
  */
-function buildTranscriptMarkdown(records = [], { category = 'Common', title = '', latestSummary = null } = {}) {
+function buildTranscriptMarkdown(records = [], { category = 'Common', title = '' } = {}) {
   const cleanCell = (s) => String(s || '').replace(/\r?\n/g, '<br>').replace(/\|/g, '\\|');
   const docHeading = title ? `# ${title}\n\n` : `# 会話・翻訳議事録 (${category})\n\n`;
   const exportedAt = new Date().toLocaleString('ja-JP');
@@ -1604,12 +1604,6 @@ function buildTranscriptMarkdown(records = [], { category = 'Common', title = ''
   md += `- **出力日時**: ${exportedAt}\n`;
   md += `- **分野**: ${category}\n`;
   md += `- **発話件数**: ${records.length}件\n\n`;
-
-  if (latestSummary && latestSummary.markdown) {
-    const metaParts = [latestSummary.modeLabel, latestSummary.rangeLabel, latestSummary.timeSpan].filter(Boolean).join(' / ');
-    md += `## 会話サマリー${metaParts ? ` (${metaParts})` : ''}\n\n`;
-    md += `${String(latestSummary.markdown).trim()}\n\n---\n\n`;
-  }
 
   md += '## 確定翻訳タイムライン\n\n';
   md += '| 時刻 | 話者 | 言語 | 原文 | 訳文 |\n|---|---|---|---|---|\n';
@@ -1621,22 +1615,13 @@ function buildTranscriptMarkdown(records = [], { category = 'Common', title = ''
 }
 
 /**
- * シンプルな時系列プレーンテキスト議事録を生成する
+ * シンプルな時系列プレーンテキスト議事録を生成する（サマリーは独立出力へ分離）
  */
-function buildTranscriptTxt(records = [], { category = 'Common', title = '', latestSummary = null } = {}) {
+function buildTranscriptTxt(records = [], { category = 'Common', title = '' } = {}) {
   const lines = [];
   lines.push(title || `会話・翻訳議事録 (${category})`);
   lines.push(`出力日時: ${new Date().toLocaleString('ja-JP')} / 発話件数: ${records.length}件`);
   lines.push('==================================================');
-
-  if (latestSummary && latestSummary.markdown) {
-    const metaParts = [latestSummary.modeLabel, latestSummary.rangeLabel, latestSummary.timeSpan].filter(Boolean).join(' / ');
-    lines.push('');
-    lines.push(`【会話サマリー${metaParts ? ` (${metaParts})` : ''}】`);
-    lines.push(String(latestSummary.markdown).trim());
-    lines.push('');
-    lines.push('--------------------------------------------------');
-  }
 
   for (const r of records) {
     const langLabel = getLanguageDisplayName(r.speakerLang, r.mixedSubLangs, r.colloquialMix);
@@ -1650,19 +1635,91 @@ function buildTranscriptTxt(records = [], { category = 'Common', title = '', lat
 }
 
 /**
- * 旧バージョン(v3.2.0以前)の GAS Web App がデプロイされている環境でも
- * ドキュメント最上部へ確実にサマリーを書き込むための後方互換レコードを生成する
+ * 作成されたサマリー履歴を古い順（作成順）で抽出し、有効なエントリのみ返す
  */
-function buildLegacySummaryFallbackRecord(summary) {
-  const metaParts = [summary?.modeLabel, summary?.rangeLabel, summary?.timeSpan].filter(Boolean).join(' / ');
+function getChronologicalSummaries(summaryHistory = []) {
+  const valid = (Array.isArray(summaryHistory) ? summaryHistory : [])
+    .filter((s) => s && typeof s.markdown === 'string' && s.markdown.trim() !== '');
+  // summaryHistory は unshift で先頭に最新が積まれるため逆順が時系列順
+  const chronological = [...valid].reverse();
+  chronological.sort((a, b) => {
+    const ta = typeof a.createdAt === 'number' && !isNaN(a.createdAt) ? a.createdAt : null;
+    const tb = typeof b.createdAt === 'number' && !isNaN(b.createdAt) ? b.createdAt : null;
+    if (ta !== null && tb !== null) return ta - tb;
+    return 0;
+  });
+  return chronological;
+}
+
+/**
+ * サマリー1件分のヘッダメタ情報を整形する
+ */
+function formatSummaryHeaderMeta(entry = {}, defaultCategory = 'Common') {
+  const createdLabel = entry.generatedDateTime || entry.generatedAt || '--:--:--';
+  const modePlain = entry.modeLabel || (entry.mode === 'minutes' ? '議事録用' : '進行中チェック');
+  const modeIcon = entry.mode === 'minutes' ? '📋' : '⚡';
+  const modeWithTemplate = `${modeIcon} ${modePlain}${entry.templateName ? `（${entry.templateName}）` : ''}`;
+  const rangeLabel = entry.rangeLabel || '指定範囲';
+  const timeSpan = entry.timeSpan || '--:--:--';
+  const countLabel = `${typeof entry.count === 'number' ? entry.count : 0}件${entry.hasPending ? '＋発話中1件' : ''}`;
+  const recPart = entry.recordTimeRange ? `（発話時刻: ${entry.recordTimeRange}）` : '';
+  const targetScopeDisplay = `${rangeLabel} ｜ 対象時間帯: ${timeSpan}${recPart} ｜ 対象発話数: ${countLabel}`;
+  const categoryLabel = entry.category || defaultCategory;
+  const modelDisplay = entry.model
+    ? `${entry.model}${entry.thinkingLevel ? ` [${entry.thinkingLevel}]` : ''}`
+    : '';
+
   return {
-    timestamp: summary?.generatedAt || 'SUMMARY',
-    speaker: '📝 会話サマリー',
-    speakerLang: summary?.modeLabel || 'SUMMARY',
-    original: metaParts ? `対象範囲: ${metaParts}` : '会話サマリー',
-    translated: String(summary?.markdown || '').trim(),
-    engine: summary?.model || 'Gemini 4'
+    createdLabel,
+    modePlain,
+    modeIcon,
+    modeWithTemplate,
+    rangeLabel,
+    timeSpan,
+    recordTimeRange: entry.recordTimeRange || '',
+    countLabel,
+    targetScopeDisplay,
+    categoryLabel,
+    modelDisplay
   };
+}
+
+/**
+ * 単一サマリーのMarkdownブロック（作成時間・対象文字起こし範囲ヘッダ付き）を生成する
+ */
+function buildSingleSummaryMarkdown(entry, { category = 'Common', index = null } = {}) {
+  const meta = formatSummaryHeaderMeta(entry, category);
+  const headingPrefix = index !== null ? `## サマリー #${index}` : '## 会話サマリー';
+  const headerLine = `${headingPrefix} ［${meta.modeIcon} ${meta.modePlain}］（作成: ${meta.createdLabel} / 対象: ${meta.rangeLabel}）`;
+  const lines = [
+    headerLine,
+    '',
+    `- **作成日時**: ${meta.createdLabel}`,
+    `- **サマリー種別**: ${meta.modeWithTemplate}`,
+    `- **対象文字起こし範囲**: ${meta.targetScopeDisplay}`,
+    `- **分野**: ${meta.categoryLabel}`
+  ];
+  if (meta.modelDisplay) {
+    lines.push(`- **使用モデル**: ${meta.modelDisplay}`);
+  }
+  lines.push('', String(entry?.markdown || '').trim());
+  return lines.join('\n');
+}
+
+/**
+ * 作成した全サマリーを独立したMarkdownドキュメントとして出力する
+ */
+function buildSummariesMarkdown(summaryHistory = [], { category = 'Common', title = '' } = {}) {
+  const ordered = getChronologicalSummaries(summaryHistory);
+  const docHeading = title ? `# ${title}\n\n` : `# 会話サマリー集 (${category})\n\n`;
+  const exportedAt = new Date().toLocaleString('ja-JP');
+  let md = docHeading;
+  md += `- **出力日時**: ${exportedAt}\n`;
+  md += `- **分野**: ${category}\n`;
+  md += `- **収録サマリー数**: 全 ${ordered.length} 件（作成順）\n\n---\n\n`;
+  md += ordered.map((s, idx) => buildSingleSummaryMarkdown(s, { category, index: idx + 1 })).join('\n\n---\n\n');
+  md += '\n';
+  return md;
 }
 
 /**
@@ -1694,7 +1751,7 @@ function matchesTimelineFilter(record, query = '', filter = 'all') {
 /**
  * セッション下書き保存用オブジェクトを構築する
  */
-function serializeSessionDraft({ records = [], summaryHistory = [], chatHistory = [], category = 'Common', savedAt = Date.now() } = {}) {
+function serializeSessionDraft({ records = [], summaryHistory = [], chatHistory = [], category = 'Common', summaryDocId = '', savedAt = Date.now() } = {}) {
   const safeRecords = records.slice(-500).map((r) => ({
     id: r.id,
     time: r.time || '',
@@ -1714,15 +1771,20 @@ function serializeSessionDraft({ records = [], summaryHistory = [], chatHistory 
     isTranslating: false
   }));
 
-  const safeSummaries = (summaryHistory || []).slice(0, 10).map((s) => ({
+  const safeSummaries = (summaryHistory || []).slice(0, 100).map((s) => ({
     id: s.id,
+    createdAt: typeof s.createdAt === 'number' && !isNaN(s.createdAt) ? s.createdAt : null,
     generatedAt: s.generatedAt || '',
+    generatedDateTime: s.generatedDateTime || '',
     mode: s.mode || '',
     modeLabel: s.modeLabel || '',
+    templateName: s.templateName || '',
     rangeLabel: s.rangeLabel || '',
     timeSpan: s.timeSpan || '',
-    count: s.count || 0,
-    hasPending: false,
+    recordTimeRange: s.recordTimeRange || '',
+    count: typeof s.count === 'number' ? s.count : 0,
+    hasPending: Boolean(s.hasPending),
+    category: s.category || category,
     markdown: s.markdown || '',
     model: s.model || '',
     thinkingLevel: s.thinkingLevel || ''
@@ -1746,6 +1808,7 @@ function serializeSessionDraft({ records = [], summaryHistory = [], chatHistory 
     version: APP_VERSION,
     savedAt,
     category,
+    summaryDocId: summaryDocId || '',
     records: safeRecords,
     summaryHistory: safeSummaries,
     chatHistory: safeChats
@@ -1795,7 +1858,8 @@ function mergeRestoredDraft(prevDraft, currentRecords = [], currentSummaries = [
   return {
     records: mergedRecords,
     summaryHistory: mergedSummaries,
-    chatHistory: mergedChats.slice(-40)
+    chatHistory: mergedChats.slice(-40),
+    summaryDocId: prevDraft?.summaryDocId || ''
   };
 }
 
@@ -1839,7 +1903,6 @@ class ConfigManager {
     MIC_DEVICE_ID: 'glt_mic_device_id',
     FONT_SIZE: 'glt_font_size',
     THEME: 'glt_theme',
-    INCLUDE_SUMMARY_IN_DOC: 'glt_include_summary_in_doc',
     SESSION_DRAFT: 'glt_session_draft',
     SESSION_DRAFT_PREV: 'glt_session_draft_prev'
   });
@@ -4351,7 +4414,7 @@ class GasStorageClient {
 
   static async saveTranscript(
     gasUrl,
-    { documentId, title, folderId, records, summary, direction, partnerLang, recognitionProfile, category, model, token, saveMode = 'sync' }
+    { documentId, title, folderId, records, direction, partnerLang, recognitionProfile, category, model, token, saveMode = 'sync' }
   ) {
     const trimmedUrl = GasStorageClient._validateGasUrl(gasUrl);
     if (!records || records.length === 0) throw new Error('保存対象の確定翻訳レコードがありません。');
@@ -4372,9 +4435,6 @@ class GasStorageClient {
       saveMode,
       records
     };
-    if (summary && summary.markdown) {
-      payload.summary = summary;
-    }
 
     let res;
     try {
@@ -4398,6 +4458,81 @@ class GasStorageClient {
 
     const data = GasStorageClient._parseGasJson(await res.text());
     if (data.status === 'error') {
+      const err = new Error(data.message || 'GAS処理エラー');
+      err.code = data.code;
+      throw err;
+    }
+    return data;
+  }
+
+  static async saveSummaries(
+    gasUrl,
+    { documentId, title, folderId, summaries, category, token, saveMode = 'sync' }
+  ) {
+    const trimmedUrl = GasStorageClient._validateGasUrl(gasUrl);
+    if (!Array.isArray(summaries) || summaries.length === 0) {
+      throw new Error('保存対象のサマリーがありません。');
+    }
+
+    const extractedFolderId = GasStorageClient.extractFolderId(folderId);
+    const payload = {
+      action: 'saveSummaries',
+      token: token || '',
+      documentId: GasStorageClient.extractDocId(documentId),
+      title: title || '',
+      folderId: extractedFolderId,
+      outputFolderId: extractedFolderId,
+      category: category || DEFAULT_SETTINGS.DEFAULT_CATEGORY,
+      saveMode,
+      summaries
+    };
+
+    let res;
+    try {
+      res = await fetchWithTimeout(trimmedUrl, {
+        method: 'POST',
+        mode: 'cors',
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify(payload)
+      }, 40000);
+    } catch (netErr) {
+      if (netErr.name === 'AbortError') {
+        throw new Error('サマリーのGAS保存が40秒以内に完了しませんでした（タイムアウト）。通信環境またはGoogle Apps Scriptの実行状況を確認してください。');
+      }
+      throw new Error('GASサーバーと通信できませんでした (CORSまたは接続遮断)。GASのデプロイで「アクセスできるユーザー: 全員」が設定されているか確認してください。');
+    }
+
+    if (!res.ok) {
+      throw new Error(`GAS通信HTTPエラー: ${res.status}`);
+    }
+
+    const data = GasStorageClient._parseGasJson(await res.text());
+    if (data.status === 'error') {
+      if (data.code === 'UNKNOWN_ACTION') {
+        const fallbackRecords = summaries.map((s, idx) => {
+          const meta = formatSummaryHeaderMeta(s, category);
+          return {
+            timestamp: `${meta.createdLabel} 作成`,
+            speaker: `📝 サマリー #${idx + 1} [${meta.modePlain}]`,
+            speakerLang: s.rangeLabel || 'SUMMARY',
+            original: `作成日時: ${meta.createdLabel} | 種別: ${meta.modeWithTemplate} | ${meta.targetScopeDisplay}${meta.modelDisplay ? ` | モデル: ${meta.modelDisplay}` : ''}`,
+            translated: String(s.markdown || '').trim(),
+            engine: s.model || 'Gemini 4'
+          };
+        });
+        const fallbackTitle = title || `Meeting_Summaries_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`;
+        const fallbackData = await GasStorageClient.saveTranscript(trimmedUrl, {
+          documentId,
+          title: fallbackTitle,
+          folderId: extractedFolderId,
+          records: fallbackRecords,
+          category,
+          token,
+          saveMode: 'sync'
+        });
+        return { ...fallbackData, legacyFallback: true };
+      }
       const err = new Error(data.message || 'GAS処理エラー');
       err.code = data.code;
       throw err;
@@ -4875,11 +5010,14 @@ class App {
 
     // State & concurrency locks
     this.hasUnsavedChanges = false;
+    this.hasUnsavedSummaries = false;
+    this.summaryDocId = '';
     this.isRecording = false;
     this.isStarting = false;
     this.isPaused = false;
     this.isSummarizing = false;
     this.isSavingDocs = false;
+    this.isSavingSummaryDocs = false;
     this.summaryBodyCollapsed = false;
 
     // v3.3.0+ UX & v3.4.0/v3.5.0 Summary & AI Chat state
@@ -4936,7 +5074,7 @@ class App {
     }, 15000);
     this.log(
       'info',
-      `初期化完了 (v${APP_VERSION})。日本語清書・AIチャット相談・Gemini 4 サマリー (進行中チェック: Hydrogen / 議事録用: Neon)・85+多言語対応が有効です。`
+      `初期化完了 (v${APP_VERSION})。日本語清書・AIチャット相談・Gemini 4 サマリー (進行中チェック/議事録用: Hydrogen [Neon切替可]・全サマリーMD/Docs独立出力)・85+多言語対応が有効です。`
     );
   }
 
@@ -5013,7 +5151,6 @@ class App {
     this.elAdvancedPanelBody = byId('advanced-panel-body');
 
     this.elRadioDocModes = document.getElementsByName('doc-save-mode');
-    this.elCheckIncludeSummary = byId('check-include-summary');
     this.elInputDocTitle = byId('input-doc-title');
     this.elInputDocId = byId('input-doc-id');
     this.elInputFolderId = byId('input-folder-id');
@@ -5080,6 +5217,14 @@ class App {
     this.elInputMinutesPrompt = byId('input-minutes-prompt');
     this.elSummaryTargetPreview = byId('summary-target-preview');
     this.elBtnGenerateSummary = byId('btn-generate-summary');
+    this.elBtnExportSummariesMd = byId('btn-export-summaries-md');
+    this.elBtnSaveSummariesDocs = byId('btn-save-summaries-docs');
+    this.elSaveSummariesDocsText = byId('btn-save-summaries-docs-text');
+    this.elSummaryCountBadge = byId('summary-count-badge');
+    this.elSavedSummaryDocBanner = byId('saved-summary-doc-banner');
+    this.elSavedSummaryDocLink = byId('saved-summary-doc-link');
+    this.elSavedSummaryFolderSep = byId('saved-summary-folder-sep');
+    this.elSavedSummaryFolderLink = byId('saved-summary-folder-link');
     this.elSummaryResultCard = byId('summary-result-card');
     this.elSummaryMetaBadge = byId('summary-meta-badge');
     this.elSelectSummaryHistory = byId('select-summary-history');
@@ -5269,7 +5414,6 @@ class App {
 
     this.autoSave = ConfigManager.get(K.AUTO_SAVE, 'false') === 'true';
     this.docMode = ConfigManager.get(K.DOC_MODE, 'new');
-    this.includeSummaryInDoc = ConfigManager.get(K.INCLUDE_SUMMARY_IN_DOC, 'true') !== 'false';
     this.folderId = ConfigManager.get(K.FOLDER_ID, DEFAULT_SETTINGS.DEFAULT_FOLDER_ID);
     this.lastDocId = ConfigManager.get(K.LAST_DOC_ID, '');
 
@@ -5307,7 +5451,6 @@ class App {
     this.elSelectLiveModel.value = this.liveModel;
     if (this.elInputSystemInstruction) this.elInputSystemInstruction.value = this.systemInstruction;
     this.elCheckAutoSave.checked = this.autoSave;
-    if (this.elCheckIncludeSummary) this.elCheckIncludeSummary.checked = this.includeSummaryInDoc;
     if (this.elInputFolderId) this.elInputFolderId.value = this.folderId;
     if (this.elInputDefaultFolderId) this.elInputDefaultFolderId.value = this.folderId;
     if (this.lastDocId) this.elInputDocId.value = this.lastDocId;
@@ -5363,6 +5506,7 @@ class App {
     if (this.elInputSummaryCustomMin) this.elInputSummaryCustomMin.value = String(this.summaryCustomMin);
     this._syncSummaryModeUI();
     this._syncSummaryRangeUI();
+    this._syncSummaryExportUI();
 
     const savedAiTab = ConfigManager.get(K.AI_ASSIST_TAB, 'summary');
     this.aiAssistTab = savedAiTab === 'chat' ? 'chat' : 'summary';
@@ -5521,7 +5665,7 @@ class App {
     });
 
     this.elBtnClearFeed.addEventListener('click', () => {
-      if (this.records.length === 0 && this.chatHistory.length === 0 && !this.isChatting) return;
+      if (this.records.length === 0 && this.summaryHistory.length === 0 && this.chatHistory.length === 0 && !this.isChatting) return;
       if (!confirm('タイムラインの翻訳履歴を全消去しますか？')) return;
 
       this._sessionEpoch += 1;
@@ -5542,6 +5686,10 @@ class App {
       this.records = [];
       this.summaryHistory = [];
       this.currentSummaryId = null;
+      this.hasUnsavedSummaries = false;
+      this.summaryDocId = '';
+      if (this.elSavedSummaryDocBanner) this.elSavedSummaryDocBanner.style.display = 'none';
+      this._syncSummaryExportUI();
       this.chatHistory = [];
       this._chatLoadingText = '';
       this._elChatLoadingBody = null;
@@ -5588,11 +5736,6 @@ class App {
         this._syncDocModeUI();
       });
     }
-
-    this.elCheckIncludeSummary?.addEventListener('change', (e) => {
-      this.includeSummaryInDoc = e.target.checked;
-      ConfigManager.set(K.INCLUDE_SUMMARY_IN_DOC, String(this.includeSummaryInDoc));
-    });
 
     this.elInputDocId.addEventListener('input', (e) => {
       const sanitized = GasStorageClient.extractDocId(e.target.value);
@@ -5734,6 +5877,8 @@ class App {
     }
 
     this.elBtnGenerateSummary?.addEventListener('click', () => this.generateSummary());
+    this.elBtnExportSummariesMd?.addEventListener('click', () => this.exportSummariesMarkdown());
+    this.elBtnSaveSummariesDocs?.addEventListener('click', () => this.saveSummariesToDocs());
 
     this.elSelectSummaryHistory?.addEventListener('change', (e) => {
       this.currentSummaryId = e.target.value;
@@ -6379,12 +6524,15 @@ class App {
   // ---- Session Draft Auto-Save & Restore ----
   _initSessionDraft() {
     const K = ConfigManager.STORAGE_KEYS;
+    const hasDraftItems = (d) => Boolean(
+      d && ((Array.isArray(d.records) && d.records.length > 0) || (Array.isArray(d.summaryHistory) && d.summaryHistory.length > 0))
+    );
     try {
       const rawCurrent = ConfigManager.get(K.SESSION_DRAFT, '');
       if (rawCurrent) {
         ConfigManager.remove(K.SESSION_DRAFT);
         const parsed = JSON.parse(rawCurrent);
-        if (parsed && Array.isArray(parsed.records) && parsed.records.length > 0) {
+        if (hasDraftItems(parsed)) {
           ConfigManager.set(K.SESSION_DRAFT_PREV, rawCurrent);
         }
       }
@@ -6392,13 +6540,16 @@ class App {
       const rawPrev = ConfigManager.get(K.SESSION_DRAFT_PREV, '');
       if (rawPrev) {
         const prev = JSON.parse(rawPrev);
-        if (prev && Array.isArray(prev.records) && prev.records.length > 0) {
+        if (hasDraftItems(prev)) {
           this._pendingPrevDraft = prev;
           const savedTimeStr = prev.savedAt
             ? new Date(prev.savedAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
             : '';
+          const recCount = Array.isArray(prev.records) ? prev.records.length : 0;
+          const sumCount = Array.isArray(prev.summaryHistory) ? prev.summaryHistory.length : 0;
+          const itemLabel = recCount > 0 ? `${recCount}件の発話` : `${sumCount}件のサマリー`;
           if (this.elDraftRestoreText) {
-            this.elDraftRestoreText.textContent = `前回の未保存セッション（${prev.records.length}件の発話${savedTimeStr ? `・${savedTimeStr}` : ''}）が見つかりました。`;
+            this.elDraftRestoreText.textContent = `前回の未保存セッション（${itemLabel}${savedTimeStr ? `・${savedTimeStr}` : ''}）が見つかりました。`;
           }
           if (this.elDraftRestoreBanner) {
             this.elDraftRestoreBanner.style.display = 'flex';
@@ -6418,7 +6569,10 @@ class App {
     const K = ConfigManager.STORAGE_KEYS;
     const hasPendingTrans = this.records.some((r) => r.isTranslating);
     const hasChat = Array.isArray(this.chatHistory) && this.chatHistory.length > 0;
-    if (!this.records || this.records.length === 0 || (!this.hasUnsavedChanges && !this.isRecording && !hasPendingTrans && !hasChat)) {
+    const hasRecsOrSums =
+      (Array.isArray(this.records) && this.records.length > 0) ||
+      (Array.isArray(this.summaryHistory) && this.summaryHistory.length > 0);
+    if (!hasRecsOrSums || (!this.hasUnsavedChanges && !this.hasUnsavedSummaries && !this.isRecording && !hasPendingTrans && !hasChat)) {
       if (this._lastDraftJson !== '' || ConfigManager.get(K.SESSION_DRAFT, '')) {
         ConfigManager.remove(K.SESSION_DRAFT);
         this._lastDraftJson = '';
@@ -6432,13 +6586,15 @@ class App {
         summaryHistory: this.summaryHistory,
         chatHistory: this.chatHistory,
         category: this.category,
+        summaryDocId: this.summaryDocId,
         savedAt: Date.now()
       });
       const compareKey = JSON.stringify({
         r: draftObj.records,
         s: draftObj.summaryHistory,
         ch: draftObj.chatHistory,
-        c: draftObj.category
+        c: draftObj.category,
+        sd: draftObj.summaryDocId
       });
       if (!force && compareKey === this._lastDraftJson) return;
       this._lastDraftJson = compareKey;
@@ -6457,6 +6613,9 @@ class App {
     this.records = merged.records;
     this.summaryHistory = merged.summaryHistory;
     this.chatHistory = Array.isArray(merged.chatHistory) ? merged.chatHistory : [];
+    if (!this.summaryDocId && merged.summaryDocId) {
+      this.summaryDocId = merged.summaryDocId;
+    }
 
     if (this.elTranscriptList) {
       this.elTranscriptList.innerHTML = '';
@@ -6478,6 +6637,8 @@ class App {
     if (this.elDraftRestoreBanner) this.elDraftRestoreBanner.style.display = 'none';
 
     this.hasUnsavedChanges = this.records.length > 0;
+    this.hasUnsavedSummaries = this.summaryHistory.length > 0;
+    this._syncSummaryExportUI();
     this.unsavedFinalizedDelta = this.getFinalizedRecords().length;
     this._saveDraftIfNeeded(true);
     this._applyTimelineFilter();
@@ -6541,7 +6702,6 @@ class App {
     const pad = (n) => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     const customTitle = this.elInputDocTitle?.value.trim() || '';
-    const latestSummary = this._getActiveSummary();
 
     let content = '';
     let ext = 'md';
@@ -6552,11 +6712,11 @@ class App {
       ext = 'csv';
       mime = 'text/csv;charset=utf-8';
     } else if (format === 'txt') {
-      content = buildTranscriptTxt(this.records, { category: this.category, title: customTitle, latestSummary });
+      content = buildTranscriptTxt(this.records, { category: this.category, title: customTitle });
       ext = 'txt';
       mime = 'text/plain;charset=utf-8';
     } else {
-      content = buildTranscriptMarkdown(this.records, { category: this.category, title: customTitle, latestSummary });
+      content = buildTranscriptMarkdown(this.records, { category: this.category, title: customTitle });
       ext = 'md';
       mime = 'text/markdown;charset=utf-8';
     }
@@ -6568,6 +6728,31 @@ class App {
     this._downloadFile(content, filename, mime);
     this.log('success', `ローカルファイル出力完了: ${filename} (${this.records.length}件)`);
     this.showToast(`「${filename}」をダウンロードしました。`, 'success');
+  }
+
+  exportSummariesMarkdown() {
+    const ordered = getChronologicalSummaries(this.summaryHistory);
+    if (ordered.length === 0) {
+      this.showToast('出力するサマリーがまだありません。先に「✨ サマリー出力」でサマリーを作成してください。', 'warning');
+      return;
+    }
+
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const baseDocTitle = this.elInputDocTitle?.value.trim() || '';
+    const summaryTitle = baseDocTitle ? `${baseDocTitle} - サマリー集` : '';
+    const md = buildSummariesMarkdown(ordered, { category: this.category, title: summaryTitle });
+
+    const safeCustom = baseDocTitle
+      ? baseDocTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40)
+      : '';
+    const filename = safeCustom ? `${safeCustom}_Summaries.md` : `Summaries_${stamp}.md`;
+    this._downloadFile(md, filename, 'text/markdown;charset=utf-8');
+    this.hasUnsavedSummaries = false;
+    this._saveDraftIfNeeded(true);
+    this.log('success', `全サマリー Markdown 出力完了: ${filename} (全${ordered.length}件)`);
+    this.showToast(`全${ordered.length}件のサマリーを「${filename}」に出力しました。`, 'success');
   }
 
   _downloadFile(content, filename, mimeType) {
@@ -6645,6 +6830,14 @@ class App {
       this.elBtnToggleMinutesPrompt.textContent = this.minutesPromptOpen
         ? '▲ プロンプト調整を閉じる'
         : '✏️ プロンプト調整・登録';
+    }
+  }
+
+  _syncSummaryExportUI() {
+    const count = getChronologicalSummaries(this.summaryHistory).length;
+    if (this.elSummaryCountBadge) {
+      this.elSummaryCountBadge.textContent = String(count);
+      this.elSummaryCountBadge.style.display = count > 0 ? 'inline-block' : 'none';
     }
   }
 
@@ -6912,15 +7105,32 @@ class App {
       }
     }, 1000);
 
-    const endTimeStr = new Date(nowMs).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const nowDate = new Date(nowMs);
+    const endTimeStr = nowDate.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const datePrefix = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-${String(nowDate.getDate()).padStart(2, '0')}`;
+    const generatedDateTime = `${datePrefix} ${endTimeStr}`;
     const startTimeStr = records.length > 0 ? (records[0].time || endTimeStr) : endTimeStr;
+    const lastRecordTimeStr = records.length > 0 ? (records[records.length - 1].time || startTimeStr) : '';
+    const recordTimeRange = records.length > 0
+      ? (lastRecordTimeStr && lastRecordTimeStr !== startTimeStr ? `${startTimeStr}〜${lastRecordTimeStr}` : startTimeStr)
+      : '';
+    const windowStartTimeStr = spec.mode === 'minutes'
+      ? new Date(nowMs - spec.minutes * 60 * 1000).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      : startTimeStr;
+    const timeSpan = spec.mode === 'all'
+      ? `${startTimeStr}〜${endTimeStr}`
+      : `${windowStartTimeStr}〜${endTimeStr}`;
+    const activeTemplateName = effectiveMode === 'minutes'
+      ? (this.minutesTemplates.find((t) => t.id === this.activeMinutesTemplateId)?.name || 'カスタム')
+      : '';
+
     this.log('info', `会話サマリー生成開始 [${modeLabel}] (範囲: ${spec.label}, 対象: ${records.length}件${pendingText ? '+認識中1件' : ''})`);
 
     try {
       const result = await this.summaryService.generateSummary({
         records,
         pendingText,
-        rangeLabel: spec.mode === 'all' ? `セッション全体 (${startTimeStr}〜${endTimeStr})` : `${spec.label} (${startTimeStr}〜${endTimeStr})`,
+        rangeLabel: spec.mode === 'all' ? `セッション全体 (${timeSpan})` : `${spec.label} (${timeSpan})`,
         category: this.category,
         customPrompt: this.translationCustomPrompt,
         summaryMode: effectiveMode,
@@ -6936,13 +7146,18 @@ class App {
 
       const entry = {
         id: `sum_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: nowMs,
         generatedAt: endTimeStr,
+        generatedDateTime,
         mode: effectiveMode,
         modeLabel,
+        templateName: activeTemplateName,
         rangeLabel: spec.label,
-        timeSpan: `${startTimeStr}〜${endTimeStr}`,
+        timeSpan,
+        recordTimeRange,
         count: records.length,
         hasPending: Boolean(pendingText),
+        category: this.category,
         markdown: result.summary,
         model: result.model || '',
         thinkingLevel: result.thinkingLevel || ''
@@ -6950,8 +7165,9 @@ class App {
 
       this.summaryHistory.unshift(entry);
       this.currentSummaryId = entry.id;
-      this.hasUnsavedChanges = true;
-      this._saveDraftIfNeeded();
+      this.hasUnsavedSummaries = true;
+      this._syncSummaryExportUI();
+      this._saveDraftIfNeeded(true);
       if (this.elSummaryResultCard) this.elSummaryResultCard.style.display = 'flex';
       this._refreshSummaryHistorySelect();
       this._renderCurrentSummary();
@@ -7069,9 +7285,8 @@ class App {
       this.showToast('コピーするサマリーがありません。', 'warning');
       return;
     }
-    const modePrefix = entry.modeLabel ? `${entry.modeLabel} / ` : '';
-    const header = `## 会話サマリー [${modePrefix}${entry.rangeLabel} / ${entry.timeSpan} / ${entry.count}件 / 分野: ${this.category}]\n\n`;
-    this.copyToClipboard(header + entry.markdown)
+    const md = buildSingleSummaryMarkdown(entry, { category: this.category });
+    this.copyToClipboard(md)
       .then(() => this.showToast('サマリーをMarkdown形式でコピーしました。', 'info'))
       .catch((err) => this.showToast('コピーに失敗しました: ' + err.message, 'error'));
   }
@@ -8280,7 +8495,7 @@ class App {
     }
   }
 
-  // ---- Google Docs Sync ----
+  // ---- Google Docs Sync (Transcript Only + Separate Summaries Doc) ----
   async saveToDocs(isAuto = false) {
     if (this.isSavingDocs) {
       if (!isAuto) this.showToast('現在Googleドキュメントへ保存処理中です。完了までお待ちください。', 'info');
@@ -8322,41 +8537,6 @@ class App {
 
       const startEpoch = this._sessionEpoch;
 
-      // 手動保存時に「最新サマリーも冒頭に添付」がONかつ未出力の場合は待機または自動生成してから添付する
-      let activeSummary = this._getActiveSummary();
-      if (!isAuto && this.includeSummaryInDoc) {
-        if (this.isSummarizing) {
-          this.elBtnSaveDocs.disabled = true;
-          this.elSaveDocsText.textContent = 'サマリー完了待機中...';
-          this.log('info', '進行中のサマリー生成の完了を待機しています...');
-          let sumWait = 0;
-          while (this.isSummarizing && this._sessionEpoch === startEpoch && sumWait < 460) {
-            await new Promise((r) => setTimeout(r, 200));
-            sumWait++;
-          }
-          if (startEpoch !== this._sessionEpoch) return;
-          activeSummary = this._getActiveSummary();
-        }
-        if (!activeSummary || !activeSummary.markdown) {
-          if (this.apiKey && !this.isSummarizing) {
-            this.elBtnSaveDocs.disabled = true;
-            this.elSaveDocsText.textContent = '冒頭サマリー生成中...';
-            this.log('info', '「最新サマリーも冒頭に添付」が有効なため、保存前にサマリー（議事録用・セッション全体）を自動生成しています...');
-            await this.generateSummary({
-              overrideMode: 'minutes',
-              overrideRange: 'all',
-              silentToast: true
-            });
-            if (startEpoch !== this._sessionEpoch) return;
-            activeSummary = this._getActiveSummary();
-          } else if (!this.apiKey) {
-            this.log('warn', 'Gemini APIキー未設定のためサマリー自動生成をスキップし、確定翻訳のみ保存します。');
-          }
-        }
-      }
-
-      if (startEpoch !== this._sessionEpoch) return;
-
       const recordsToSave = finalizedItems.map((r) => ({
         timestamp: r.time,
         speaker: r.speaker,
@@ -8365,19 +8545,6 @@ class App {
         translated: r.translatedText,
         engine: r.engine
       }));
-
-      const summaryPayload = (this.includeSummaryInDoc && activeSummary && activeSummary.markdown)
-        ? {
-            markdown: activeSummary.markdown,
-            mode: activeSummary.mode || 'minutes',
-            modeLabel: activeSummary.modeLabel || '',
-            rangeLabel: activeSummary.rangeLabel || '',
-            timeSpan: activeSummary.timeSpan || '',
-            count: activeSummary.count || 0,
-            generatedAt: activeSummary.generatedAt || '',
-            model: activeSummary.model || ''
-          }
-        : null;
 
       const isExistingMode = this.docMode === 'existing';
       let docId = isExistingMode ? (this.elInputDocId.value.trim() || this.lastDocId) : '';
@@ -8389,16 +8556,15 @@ class App {
       this.elSaveDocsText.textContent = isExistingMode ? 'ドキュメント同期中...' : 'ドキュメント保存中...';
       this.log(
         'info',
-        `Google ドキュメント保存開始 (確定翻訳: ${recordsToSave.length}件${summaryPayload ? ' + 冒頭サマリー' : ''}, モード: ${isExistingMode && docId ? '同一Doc上書き同期' : '新規作成'})...`
+        `Google ドキュメント保存開始 (確定翻訳: ${recordsToSave.length}件, モード: ${isExistingMode && docId ? '同一Doc上書き同期' : '新規作成'})...`
       );
 
-      const buildSavePayload = (targetDocId, targetRecords, targetSummary) => ({
+      const buildSavePayload = (targetDocId, targetRecords) => ({
         token: this.gasToken,
         documentId: targetDocId,
         title,
         folderId,
         records: targetRecords,
-        summary: targetSummary,
         direction: this.direction,
         partnerLang: this.partnerLang,
         recognitionProfile: this.recognitionProfile,
@@ -8411,14 +8577,14 @@ class App {
       try {
         result = await GasStorageClient.saveTranscript(
           this.gasUrl,
-          buildSavePayload(docId, recordsToSave, summaryPayload)
+          buildSavePayload(docId, recordsToSave)
         );
       } catch (saveErr) {
         if (saveErr.code === 'DOC_NOT_FOUND' && docId && startEpoch === this._sessionEpoch) {
           this.log('warn', `指定ドキュメント (ID: ${docId}) が開けなかったため、新規Googleドキュメントとして再作成します...`);
           result = await GasStorageClient.saveTranscript(
             this.gasUrl,
-            buildSavePayload('', recordsToSave, summaryPayload)
+            buildSavePayload('', recordsToSave)
           );
         } else {
           throw saveErr;
@@ -8430,35 +8596,11 @@ class App {
         return;
       }
 
-      let summaryAttached = Boolean(summaryPayload && result && result.summarySaved === true);
-
-      // デプロイ済みGASが旧版(v3.2.0以前)で payload.summary が無視された場合の後方互換フォールバック
-      if (summaryPayload && result && result.summarySaved !== true && result.documentId) {
-        this.log(
-          'warn',
-          'デプロイ済みのGAS Web Appが旧バージョンのため、後方互換モードで冒頭サマリーをドキュメント先頭へ書き込みます（最新の code.gs v3.5.0 で再デプロイすると見出し・箇条書き装飾が適用されます）。'
-        );
-        try {
-          const fallbackRecords = [buildLegacySummaryFallbackRecord(summaryPayload), ...recordsToSave];
-          const fallbackRes = await GasStorageClient.saveTranscript(
-            this.gasUrl,
-            buildSavePayload(result.documentId, fallbackRecords, null)
-          );
-          if (fallbackRes) result = fallbackRes;
-          summaryAttached = true;
-        } catch (fallbackErr) {
-          this.log('warn', `旧GAS互換サマリー追記に失敗したため、確定翻訳のみの保存結果を使用します: ${fallbackErr.message}`);
-          summaryAttached = false;
-        }
-      }
-
-      if (startEpoch !== this._sessionEpoch) return;
-
       this.savedRecordCount = recordsToSave.length;
       this.unsavedFinalizedDelta = 0;
       this.hasUnsavedChanges = false;
       if (!this.records.some((r) => r.isTranslating)) {
-        if (this.chatHistory && this.chatHistory.length > 0) {
+        if ((this.chatHistory && this.chatHistory.length > 0) || (this.hasUnsavedSummaries && this.summaryHistory.length > 0)) {
           this._saveDraftIfNeeded(true);
         } else {
           ConfigManager.remove(ConfigManager.STORAGE_KEYS.SESSION_DRAFT);
@@ -8495,12 +8637,11 @@ class App {
         this.elSavedFolderLink.style.display = 'none';
       }
 
-      const summarySuffix = summaryAttached ? '＋冒頭サマリー' : '';
-      this.log('success', `Google ドキュメント同期保存完了 (確定翻訳: 全${recordsToSave.length}件${summarySuffix}): ${result.documentUrl}`);
+      this.log('success', `Google ドキュメント同期保存完了 (確定翻訳: 全${recordsToSave.length}件): ${result.documentUrl}`);
       this.showToast(
         isAuto
-          ? `確定翻訳 (全${recordsToSave.length}件${summarySuffix}) をGoogleドキュメントに自動同期しました。`
-          : `確定翻訳 (全${recordsToSave.length}件${summarySuffix}) をGoogleドキュメントへ保存完了しました！`,
+          ? `確定翻訳 (全${recordsToSave.length}件) をGoogleドキュメントに自動同期しました。`
+          : `確定翻訳 (全${recordsToSave.length}件) をGoogleドキュメントへ保存完了しました！`,
         'success'
       );
     } catch (err) {
@@ -8512,6 +8653,121 @@ class App {
       this.elBtnSaveDocs.disabled = false;
       this.elSaveDocsText.textContent = 'Google ドキュメントに保存';
       this._updateUIState();
+    }
+  }
+
+  async saveSummariesToDocs() {
+    if (this.isSavingSummaryDocs) {
+      this.showToast('現在サマリーのGoogleドキュメント保存処理中です。完了までお待ちください。', 'info');
+      return;
+    }
+
+    if (!this.gasUrl) {
+      this.showToast('Google ドキュメント保存には「⚙️ 設定」での GAS Web App URL 登録が必要です。', 'warning');
+      this._openSettingsModal();
+      return;
+    }
+
+    const ordered = getChronologicalSummaries(this.summaryHistory);
+    if (ordered.length === 0) {
+      this.showToast('保存対象のサマリーがまだありません。先に「✨ サマリー出力」でサマリーを作成してください。', 'warning');
+      return;
+    }
+
+    const startEpoch = this._sessionEpoch;
+    this.isSavingSummaryDocs = true;
+    if (this.elBtnSaveSummariesDocs) this.elBtnSaveSummariesDocs.disabled = true;
+    if (this.elSaveSummariesDocsText) {
+      this.elSaveSummariesDocsText.textContent = this.summaryDocId ? 'サマリー同期中...' : 'サマリー保存中...';
+    }
+
+    try {
+      const baseDocTitle = this.elInputDocTitle?.value.trim() || '';
+      const summaryTitle = baseDocTitle ? `${baseDocTitle}_サマリー集` : '';
+      const folderId = this.elInputFolderId ? this.elInputFolderId.value.trim() : this.folderId;
+
+      this.log(
+        'info',
+        `全サマリー Google ドキュメント保存開始 (全${ordered.length}件 / 作成順, モード: ${this.summaryDocId ? '同一サマリーDoc上書き同期' : '新規作成'})...`
+      );
+
+      let result;
+      try {
+        result = await GasStorageClient.saveSummaries(this.gasUrl, {
+          token: this.gasToken,
+          documentId: this.summaryDocId,
+          title: summaryTitle,
+          folderId,
+          summaries: ordered,
+          category: this.category,
+          saveMode: 'sync'
+        });
+      } catch (saveErr) {
+        if (saveErr.code === 'DOC_NOT_FOUND' && this.summaryDocId && startEpoch === this._sessionEpoch) {
+          this.log('warn', '指定されたサマリーGoogleドキュメントが見つからなかったため、新規作成します...');
+          result = await GasStorageClient.saveSummaries(this.gasUrl, {
+            token: this.gasToken,
+            documentId: '',
+            title: summaryTitle,
+            folderId,
+            summaries: ordered,
+            category: this.category,
+            saveMode: 'sync'
+          });
+        } else {
+          throw saveErr;
+        }
+      }
+
+      if (startEpoch !== this._sessionEpoch) {
+        this.log('info', '履歴クリア前に開始されたサマリーGoogleドキュメント保存の結果反映をスキップしました。');
+        return;
+      }
+
+      if (result?.legacyFallback) {
+        this.log(
+          'warn',
+          'デプロイ済みのGAS Web Appが旧バージョンのため、後方互換モードでサマリー一覧を別Googleドキュメントに書き込みました（最新の code.gs v3.7.0 へ更新すると見出し・ヘッダ付きで整形されます）。'
+        );
+      }
+
+      if (result?.documentId) {
+        this.summaryDocId = result.documentId;
+      }
+      this.hasUnsavedSummaries = false;
+      this._saveDraftIfNeeded(true);
+
+      const safeDocUrl = /^https?:\/\//i.test(String(result?.documentUrl || '')) ? result.documentUrl : '#';
+      const safeFolderUrl = /^https?:\/\//i.test(String(result?.folderUrl || '')) ? result.folderUrl : '';
+      if (this.elSavedSummaryDocBanner) {
+        this.elSavedSummaryDocBanner.style.display = 'flex';
+      }
+      if (this.elSavedSummaryDocLink) {
+        this.elSavedSummaryDocLink.href = safeDocUrl;
+        this.elSavedSummaryDocLink.textContent = `📄 ${result?.documentTitle || 'サマリードキュメント'} を開く ↗`;
+      }
+      if (safeFolderUrl && this.elSavedSummaryFolderLink && this.elSavedSummaryFolderSep) {
+        this.elSavedSummaryFolderSep.style.display = 'inline';
+        this.elSavedSummaryFolderLink.style.display = 'inline';
+        this.elSavedSummaryFolderLink.href = safeFolderUrl;
+        this.elSavedSummaryFolderLink.textContent = `📁 ${result?.folderName || '保存先フォルダ'} ↗`;
+      } else if (this.elSavedSummaryFolderLink && this.elSavedSummaryFolderSep) {
+        this.elSavedSummaryFolderSep.style.display = 'none';
+        this.elSavedSummaryFolderLink.style.display = 'none';
+      }
+
+      this.log('success', `全サマリー Google ドキュメント保存完了 (全${ordered.length}件): ${result?.documentUrl || ''}`);
+      this.showToast(`全${ordered.length}件のサマリーをGoogleドキュメントへ保存完了しました！`, 'success');
+    } catch (err) {
+      console.error('Save summaries to Docs failed:', err);
+      this.log('error', `サマリーGAS保存失敗: ${err.message}`);
+      this.showToast('サマリー保存に失敗しました: ' + err.message, 'error');
+    } finally {
+      this.isSavingSummaryDocs = false;
+      if (this.elBtnSaveSummariesDocs) this.elBtnSaveSummariesDocs.disabled = false;
+      if (this.elSaveSummariesDocsText) {
+        this.elSaveSummariesDocsText.textContent = '全サマリーをDocs保存';
+      }
     }
   }
 
@@ -8590,8 +8846,7 @@ class App {
 
     const md = buildTranscriptMarkdown(this.records, {
       category: this.category,
-      title: this.elInputDocTitle?.value.trim() || '',
-      latestSummary: this._getActiveSummary()
+      title: this.elInputDocTitle?.value.trim() || ''
     });
 
     this.copyToClipboard(md)
