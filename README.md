@@ -1,6 +1,6 @@
-# Multilingual Transcriber - 多言語音声認識・文脈翻訳システム (v3.7.0)
+# Multilingual Transcriber - 多言語音声認識・文脈翻訳システム (v3.8.0)
 
-Google Gemini Live API（`models/gemini-3.5-transcribe-live`）およびブラウザ標準音声認識（Web Speech API）に対応した、国際会議・ビジネス雑談・日本語会議・現地監査向けの**多言語リアルタイム文字起こし・長文文脈翻訳／日本語清書・Gemini 4 進行中チェック/議事録サマリー・全サマリー独立出力（MD/Docs）・タイムライン連動AIチャット相談・ローカル/Googleドキュメント議事録出力Webアプリケーション**です。
+Google Gemini Live API（`models/gemini-transcribe-live-1` 既定／旧 `models/gemini-3.5-transcribe-live` 切り戻し対応）およびブラウザ標準音声認識（Web Speech API）に対応した、国際会議・ビジネス雑談・日本語会議・現地監査向けの**多言語リアルタイム文字起こし・長文文脈翻訳／日本語清書・Gemini 4 進行中チェック/議事録サマリー・全サマリー独立出力（MD/Docs）・タイムライン連動AIチャット相談・ローカル/Googleドキュメント議事録出力Webアプリケーション**です。
 
 サーバー設置やビルド工程は一切不要で、ブラウザ（PC / iPad / スマートフォン）から開くだけで動作します。
 
@@ -13,7 +13,7 @@ Google Gemini Live API（`models/gemini-3.5-transcribe-live`）およびブラ�
 3. [使用方法](#-使用方法)
 4. [実戦活用 Tips](#-実戦活用-tips)
 5. [ファイル構成](#️-ファイル構成)
-6. [更新履歴（v1.0.0 〜 v3.7.0 時系列）](#-更新履歴v100--v370-時系列)
+6. [更新履歴（v1.0.0 〜 v3.8.0 時系列）](#-更新履歴v100--v380-時系列)
 
 ---
 
@@ -150,7 +150,7 @@ Google Gemini Live API（`models/gemini-3.5-transcribe-live`）およびブラ�
 ### ステップ 5：Googleドキュメント自動保存のセットアップ（任意）
 Googleドキュメントへの直接保存を使いたい場合は、同梱の `code.gs` を Google Apps Script としてデプロイします。
 1. [Google Apps Script](https://script.google.com/) で「新しいプロジェクト」を作成し、`code.gs` の中身を貼り付けて保存します。
-   - ※ 旧バージョンの `code.gs` がデプロイされている状態でも後方互換フォールバックにより保存できますが、独立した全サマリードキュメント出力（`saveSummaries`：見出し・作成日時・対象文字起こし範囲ヘッダ付き整形）や `ja-to-ja-polish` 設定表記を使う場合は最新の `code.gs` (v3.7.0) に貼り替えて「デプロイを管理 ＞ 編集 ＞ 新しいバージョン」で更新してください。
+   - ※ 旧バージョンの `code.gs` がデプロイされている状態でも後方互換フォールバックにより保存できますが、独立した全サマリードキュメント出力（`saveSummaries`：見出し・作成日時・対象文字起こし範囲ヘッダ付き整形）や `ja-to-ja-polish` 設定表記を使う場合は最新の `code.gs` (v3.8.0) に貼り替えて「デプロイを管理 ＞ 編集 ＞ 新しいバージョン」で更新してください。
 2. （任意）プロジェクトの設定 ＞ **スクリプト プロパティ** に以下を設定すると、既定フォルダや認証トークンを固定できます：
    - `OUTPUT_FOLDER_ID`: 保存先GoogleドライブのフォルダID
    - `SECRET_TOKEN`: 不正アクセス防止用の任意の合言葉文字列
@@ -201,12 +201,12 @@ Googleドキュメントへの直接保存を使いたい場合は、同梱の `
 | **`index.html`** | アプリケーション画面構造（ミニLIVEバー、未保存復元バナー、すっきり整理された操作パネル、`ja-to-ja-polish` 切替、詳細折りたたみ設定、AIアシスト2タブ［全サマリー独立出力ボタン付きサマリー出力 / AIチャット相談］、ライブ原語表示、検索/フィルタ・文字起こし専用ローカル出力付きタイムライン、認識プロファイル統合済み設定/QRモーダル） |
 | **`app.js`** | フロントエンド統合ロジック（埋め込みQR生成器、設定/下書き自動保存、Wake Lock、Pre-Gain適応VAD、16kHz音響処理、Gemini Live WS自動再接続、多言語・コードスイッチング判定、長文バッファ、文脈翻訳・日本語清書、原文専用 Gemini 4 `medium` サマリー＆ `xhigh` AIチャット相談、全サマリー独立MD/Docs出力、CSV/MD/TXT出力、GAS同期） |
 | **`style.css`** | 多言語フォントスタック、RTL/LTR双方向レンダリング、2タブAIアシスト／サマリー出力ボタン／チャット吹き出し／根拠チップ／ハイライト装飾、ライト/ダークテーマ変数、文字サイズプリセット、PC 2カラム／モバイル1カラム対応レスポンシブスタイルシート |
-| **`code.gs`** | Google Apps Script バックエンド（v3.7.0：文字起こし専用Googleドキュメント同期 `save`、作成順ヘッダ付き全サマリー独立Googleドキュメント同期 `saveSummaries`、`ja-to-ja-polish` ラベル対応、フォルダ振り分け、共有トークン認証、用語集連携、`LanguageApp` 多言語フォールバック翻訳） |
+| **`code.gs`** | Google Apps Script バックエンド（v3.8.0：既定 Live モデル `gemini-transcribe-live-1`、文字起こし専用Googleドキュメント同期 `save`、作成順ヘッダ付き全サマリー独立Googleドキュメント同期 `saveSummaries`、`ja-to-ja-polish` ラベル対応、フォルダ振り分け、共有トークン認証、用語集連携、`LanguageApp` 多言語フォールバック翻訳） |
 | **`README.md`** | 機能一覧・制限事項・操作マニュアル・実戦Tips・全バージョン更新履歴（本書） |
 
 ---
 
-## 📜 更新履歴（v1.0.0 〜 v3.7.0 時系列）
+## 📜 更新履歴（v1.0.0 〜 v3.8.0 時系列）
 
 ### **v1.0.0**（2026-09-14）— 初版リリース（日英リアルタイム自動翻訳プロトタイプ）
 - `Gemini Live 日英・英日リアルタイム自動翻訳` として初版公開。
@@ -318,7 +318,7 @@ Googleドキュメントへの直接保存を使いたい場合は、同梱の `
   - 単一言語固定モード時にグレーアウトして選択不能になるメイン操作パネル上の **`認識:` プルダウン（`#select-recognition-profile`）** を削除し、ツールバーをすっきり整理。
   - 同プルダウンを **「⚙️ 設定」モーダル内の「カスタム認識言語セット」直上** へ移設し、単一言語ロック時の補足理由表示（`#recognition-profile-lock-hint`）と「💾 設定を保存して閉じる」時の一括保存・反映に対応。
 
-### **v3.7.0**（2026-12-05・最新版）— 全サマリー独立出力（MD / Googleドキュメント）＆自動サマリー添付機能の廃止
+### **v3.7.0**（2026-12-05）— 全サマリー独立出力（MD / Googleドキュメント）＆自動サマリー添付機能の廃止
 - **文字起こしへの最新サマリー自動添付・自動生成機能の廃止**:
   - `☑ 最新サマリーも冒頭に添付` チェックボックス（`#check-include-summary`）および `saveToDocs` 時の未生成サマリー自動作成・冒頭添付・`code.gs` `handleSaveTranscript` 内のサマリー埋め込み・`.md`/`.txt` 出力への最新サマリー冒頭挿入を廃止し、文字起こし出力（Googleドキュメント / Markdown / テキスト / CSV）を純粋な確定翻訳タイムライン専用に整理。
 - **作成した全サマリーの独立エクスポート機能（Markdown / Googleドキュメント）を追加**:
@@ -326,3 +326,13 @@ Googleドキュメントへの直接保存を使いたい場合は、同梱の `
   - 各サマリーおよび単体コピー（`📋 コピー`）に、**作成日時**・**サマリー種別（モード／テンプレート）**・**対象文字起こし範囲（指定範囲・対象時間帯・実際の最初〜最後の発話時刻・対象発話数）**が明確に分かる構造化ヘッダを付与。
 - **議事録サマリー標準モデルの低コスト最適化（v3.6.1〜v3.6.2 統合）**:
   - `📋 議事録用` の既定モデルを `gemini-4-hydrogen`（`medium`・非永続で必要時のみ `Neon` を選択可能）へ変更し、フォールバック先を `gemini-3.8-flash` に更新。
+
+### **v3.8.0**（2026-12-23・最新版）— `gemini-transcribe-live-1` 既定化＆タブ音声共有エラー処理改善
+- **デフォルト Live モデルを `models/gemini-transcribe-live-1` へ移行**:
+  - `DEFAULT_SETTINGS.DEFAULT_LIVE_MODEL` および `code.gs` の `LIVE_TRANSCRIBE_MODEL` を最新・低コスト（約29%安価）かつ高精度な **`models/gemini-transcribe-live-1`** へ更新。
+  - 設定画面のプルダウン（`#select-live-model`）には旧モデル `models/gemini-3.5-transcribe-live` も切り戻し用として残しつつ、`glt_live_model` を1回限りの移行フラグ（`glt_live_model_migrated_v380`）で自動更新（以降ユーザーが旧モデルを明示選択した場合はその設定を維持）。
+- **タブ・PC音声キャプチャ（`getDisplayMedia`）の起動順・エラー分離改善**:
+  - `audioSource === 'display'` 時は、Gemini Live WebSocket 接続より先に `acquireDisplayStream()` を呼び出してユーザー操作直後の権限コンテキストを確実に保持し、`systemAudio: 'include'` / `windowAudio: 'system'` ヒント（非対応ブラウザでは自動フォールバック）を付与。
+  - 共有キャンセルや音声トラック未取得（`isDisplayCaptureError`）を API 接続エラーと明確に分離し、誤って Web Speech API へフォールバックして紛らわしいメッセージ（APIキー確認案内）を出す不具合を解消。
+- **テキスト翻訳フォールバックモデルの更新**:
+  - `DEFAULT_SETTINGS.GEMINI_TEXT_MODELS` からシャットダウン済みの `gemini-2.0-flash` および旧 `gemini-1.5-flash` を除去し、`['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash']` へ整理。

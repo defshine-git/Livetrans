@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>Multilingual Transcriber - 多言語音声認識・文脈翻訳システム</title>
   <meta name="description" content="Gemini Live API (日英最優先＋ヒンディー/ウルドゥー雑談補足・85+多言語自動認識) および Web Speech API に対応した音声認識・長文文脈翻訳・任意範囲サマリーWebアプリ">
-  <link rel="stylesheet" href="style.css?v=3.7.0">
+  <link rel="stylesheet" href="style.css?v=3.8.0">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚓</text></svg>">
 </head>
 <body>
@@ -519,7 +519,7 @@
         </div>
         <div id="diag-log-container" class="diag-log-box" style="display: none;">
           <div id="diag-log" class="diag-log-content">
-            <div class="log-line log-info">[準備完了] アプリケーションが初期化されました (v3.7.0 - 全サマリー独立出力［MD/Googleドキュメント］・サマリーヘッダ強化・文字起こし分離版)。</div>
+            <div class="log-line log-info">[準備完了] アプリケーションが初期化されました (v3.8.0 - Gemini Transcribe Live 1 既定化・タブ音声共有エラー分離・翻訳フォールバック更新版)。</div>
           </div>
         </div>
       </section>
@@ -550,7 +550,7 @@
             <label for="select-engine-mode">音声認識エンジン方式</label>
             <select id="select-engine-mode" class="select-input">
               <option value="auto" selected>自動フォールバック (Gemini Live を試行し、失敗時はブラウザ認識で継続)</option>
-              <option value="gemini-live">Gemini Live API のみ (models/gemini-3.5-transcribe-live)</option>
+              <option value="gemini-live">Gemini Live API のみ (選択中の Live モデル)</option>
               <option value="web-speech">ブラウザ標準音声認識 (Web Speech API) + Gemini 高速翻訳</option>
             </select>
             <small class="form-help">
@@ -561,8 +561,12 @@
           <div class="form-group">
             <label for="select-live-model">Gemini Live モデル名</label>
             <select id="select-live-model" class="select-input">
-              <option value="models/gemini-3.5-transcribe-live" selected>models/gemini-3.5-transcribe-live</option>
+              <option value="models/gemini-transcribe-live-1" selected>models/gemini-transcribe-live-1 (推奨・最新 / 約29%安価)</option>
+              <option value="models/gemini-3.5-transcribe-live">models/gemini-3.5-transcribe-live (旧モデル・切り戻し用)</option>
             </select>
+            <small class="form-help">
+              既定は後継の <code>gemini-transcribe-live-1</code> です。挙動や認識癖に違和感がある場合は旧モデルへいつでも切り戻せます。
+            </small>
           </div>
 
           <div class="form-group" id="group-settings-recognition-profile">
@@ -719,6 +723,6 @@
     <div id="toast-container" class="toast-container"></div>
   </div>
 
-  <script src="app.js?v=3.7.0"></script>
+  <script src="app.js?v=3.8.0"></script>
 </body>
 </html>

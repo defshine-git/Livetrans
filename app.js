@@ -854,7 +854,7 @@ global.QRCode = QRCode;
 
 /**
  * app.js - Optimized Frontend Architecture for Multilingual Transcriber
- * Version: 3.7.0 (Separate Multi-Summary Export [MD/Docs] + Abolish Auto-Summary Attach + Original-Only Summary)
+ * Version: 3.8.0 (Gemini Transcribe Live 1 Default + Display Audio Pre-Acquire Fix + Active Text Model Fallbacks)
  *
  * Modules:
  *  1. Constants & Shared Utilities (Multilingual registry, Code-switch detection, Minutes templates, Base64 UTF-8)
@@ -874,11 +874,12 @@ global.QRCode = QRCode;
 // ==========================================
 // 1. Constants & Shared Utilities
 // ==========================================
-const APP_VERSION = '3.7.0';
+const APP_VERSION = '3.8.0';
 
 const DEFAULT_SETTINGS = Object.freeze({
   DEFAULT_FOLDER_ID: '15THrUI5WmO-aQIV7Nr5345jZEBOKDb8f',
-  DEFAULT_LIVE_MODEL: 'models/gemini-3.5-transcribe-live',
+  DEFAULT_LIVE_MODEL: 'models/gemini-transcribe-live-1',
+  LEGACY_LIVE_MODEL: 'models/gemini-3.5-transcribe-live',
   DEFAULT_CATEGORY: 'Common',
   DEFAULT_RECOGNITION_PROFILE: 'ja-en-hi-ur',
   DEFAULT_PARTNER_LANG: 'en',
@@ -886,8 +887,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   GEMINI_TEXT_MODELS: Object.freeze([
     'gemini-3.5-flash-lite',
     'gemini-3.8-flash',
-    'gemini-2.0-flash',
-    'gemini-1.5-flash'
+    'gemini-3.6-flash'
   ]),
   GEMINI_SUMMARY_MODELS: Object.freeze([
     'gemini-4-hydrogen',
@@ -1883,6 +1883,7 @@ class ConfigManager {
     LAST_DOC_ID: 'glt_last_doc_id',
     ENGINE_MODE: 'glt_engine_mode',
     LIVE_MODEL: 'glt_live_model',
+    LIVE_MODEL_MIGRATED_V380: 'glt_live_model_migrated_v380',
     AUDIO_SOURCE: 'glt_audio_source',
     SYSTEM_INSTRUCTION: 'glt_system_instruction',
     CHUNK_MODE: 'glt_chunk_mode',
@@ -2248,31 +2249,60 @@ class AudioCaptureService {
     return Promise.resolve();
   }
 
+  _makeDisplayCaptureError(message, code) {
+    const err = new Error(message);
+    err.isDisplayCaptureError = true;
+    err.displayCaptureCode = code;
+    return err;
+  }
+
   async _acquireMediaStream(sourceType, onEnded) {
     const isIOS = isIPadOrIOS();
 
     if (sourceType === 'display') {
       if (isIOS) {
-        throw new Error('iPad / iPhone ではOSの仕様によりタブ音声キャプチャはサポートされていません。「マイク (対面会話)」をご利用ください。');
+        throw this._makeDisplayCaptureError(
+          'iPad / iPhone ではOSの仕様によりタブ音声キャプチャはサポートされていません。「マイク (対面会話)」をご利用ください。',
+          'ios-unsupported'
+        );
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-        throw new Error('お使いのブラウザはタブ・PC音声のキャプチャに対応していません。Chrome または Edge をご利用ください。');
+        throw this._makeDisplayCaptureError(
+          'お使いのブラウザはタブ・PC音声のキャプチャに対応していません。Chrome または Edge をご利用ください。',
+          'browser-unsupported'
+        );
       }
 
       let displayStream;
       try {
-        displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        try {
+          displayStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: true,
+            systemAudio: 'include',
+            windowAudio: 'system'
+          });
+        } catch (hintErr) {
+          if (hintErr && hintErr.name === 'TypeError') {
+            displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+          } else {
+            throw hintErr;
+          }
+        }
       } catch (err) {
         if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-          throw new Error('画面・音声共有がキャンセルされました。');
+          throw this._makeDisplayCaptureError('画面・音声共有がキャンセルされました。', 'cancelled');
         }
-        throw new Error(`PC音声の共有に失敗しました: ${err.message}`);
+        throw this._makeDisplayCaptureError(`PC音声の共有に失敗しました: ${err.message}`, 'share-failed');
       }
 
       const audioTracks = displayStream.getAudioTracks();
       if (audioTracks.length === 0) {
         displayStream.getTracks().forEach((t) => t.stop());
-        throw new Error('音声が共有されていません。共有ウィンドウで「タブの音声も共有」または「音声を共有」にチェックを入れてください。');
+        throw this._makeDisplayCaptureError(
+          '音声が共有されていません。共有ウィンドウで「Chrome タブ」または「画面全体」を選択し、「タブの音声も共有」／「システム音声を共有」にチェックを入れてください。',
+          'no-audio-track'
+        );
       }
 
       displayStream.getVideoTracks().forEach((t) => t.stop());
@@ -2317,8 +2347,17 @@ class AudioCaptureService {
     throw new Error(`マイクの取得に失敗しました: ${lastError ? lastError.message : '利用可能なマイクが見つかりませんでした'}`);
   }
 
+  async acquireDisplayStream(onEnded = null) {
+    return this._acquireMediaStream('display', onEnded);
+  }
+
   async start(onChunk, onVolume, sourceType = 'mic', onEnded = null, vadHooks = {}) {
-    if (this.isRecording) return;
+    if (this.isRecording) {
+      if (vadHooks.preAcquiredStream) {
+        try { vadHooks.preAcquiredStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      }
+      return;
+    }
     this.onChunkCallback = onChunk;
     this.onVolumeCallback = onVolume;
     this.onStreamEndCallback = vadHooks.onStreamEnd || null;
@@ -2330,7 +2369,7 @@ class AudioCaptureService {
     this.unlockContext();
     await this.ensureContext();
 
-    this.mediaStream = await this._acquireMediaStream(sourceType, onEnded);
+    this.mediaStream = vadHooks.preAcquiredStream || await this._acquireMediaStream(sourceType, onEnded);
     this.sourceNode = this.audioContext.createMediaStreamSource(this.mediaStream);
 
     // 1. 80Hz Highpass Filter (低周波ノイズ除去)
@@ -3286,7 +3325,7 @@ class GeminiLiveClient {
       return ['ja-JP', 'en-US', 'en-IN'];
     }
     if (this.recognitionProfile === 'multilingual-auto') {
-      // 空配列により Gemini 3.5 Transcribe Live の85+言語自動識別＆コードスイッチングを有効化
+      // 空配列により Gemini Transcribe Live 1（旧 3.5 互換）の88言語自動識別＆コードスイッチングを有効化
       return [];
     }
     if (this.recognitionProfile === 'multilingual-custom') {
@@ -5401,7 +5440,18 @@ class App {
     if (!VoiceActivityDetector.PRESETS[this.vadMode]) this.vadMode = 'auto';
     this.micDeviceId = ConfigManager.get(K.MIC_DEVICE_ID, '');
     this.engineMode = ConfigManager.get(K.ENGINE_MODE, 'auto');
-    this.liveModel = ConfigManager.get(K.LIVE_MODEL, DEFAULT_SETTINGS.DEFAULT_LIVE_MODEL);
+    const savedLiveModel = ConfigManager.get(K.LIVE_MODEL, DEFAULT_SETTINGS.DEFAULT_LIVE_MODEL);
+    if (ConfigManager.get(K.LIVE_MODEL_MIGRATED_V380, '') !== 'true') {
+      if (!savedLiveModel || savedLiveModel === DEFAULT_SETTINGS.LEGACY_LIVE_MODEL) {
+        this.liveModel = DEFAULT_SETTINGS.DEFAULT_LIVE_MODEL;
+        ConfigManager.set(K.LIVE_MODEL, this.liveModel);
+      } else {
+        this.liveModel = savedLiveModel;
+      }
+      ConfigManager.set(K.LIVE_MODEL_MIGRATED_V380, 'true');
+    } else {
+      this.liveModel = savedLiveModel || DEFAULT_SETTINGS.DEFAULT_LIVE_MODEL;
+    }
 
     // v3.1.1 既定の4言語制限プロンプトが localStorage に残っている場合は v3.2.0 既定へ自動マイグレーション
     const rawSystemInstruction = ConfigManager.get(K.SYSTEM_INSTRUCTION, DEFAULT_SYSTEM_INSTRUCTION);
@@ -5448,7 +5498,14 @@ class App {
     if (this.elSelectDefaultGain) this.elSelectDefaultGain.value = this.gain;
     if (this.elSelectVadMode) this.elSelectVadMode.value = this.vadMode;
     this.elSelectEngineMode.value = this.engineMode;
-    this.elSelectLiveModel.value = this.liveModel;
+    if (this.elSelectLiveModel) {
+      this.elSelectLiveModel.value = this.liveModel;
+      if (this.elSelectLiveModel.value !== this.liveModel) {
+        this.liveModel = DEFAULT_SETTINGS.DEFAULT_LIVE_MODEL;
+        this.elSelectLiveModel.value = this.liveModel;
+        ConfigManager.set(K.LIVE_MODEL, this.liveModel);
+      }
+    }
     if (this.elInputSystemInstruction) this.elInputSystemInstruction.value = this.systemInstruction;
     this.elCheckAutoSave.checked = this.autoSave;
     if (this.elInputFolderId) this.elInputFolderId.value = this.folderId;
@@ -7805,19 +7862,54 @@ class App {
       this._updateStatus('connecting');
       let liveConnected = false;
 
+      if (this.audioSource === 'display' && this.engineMode === 'web-speech') {
+        throw new Error('タブ・PC音声キャプチャは Gemini Live API でのみ動作します。音声認識エンジン方式を「自動フォールバック」または「Gemini Live API のみ」に切り替えてください。');
+      }
+
       if (this.engineMode === 'auto' || this.engineMode === 'gemini-live') {
+        const isDisplay = this.audioSource === 'display';
+        let preAcquiredStream = null;
+        let displayShareStoppedDuringConnect = false;
+        let liveSocketConnected = false;
         try {
-          this.log('info', 'Gemini Live WebSocket へ接続試行中...');
+          if (isDisplay) {
+            this.audioService.unlockContext();
+            this.log('info', '🖥️ タブ・PC音声キャプチャ開始 (16kHz PCM)...');
+            this.showToast('共有ウィンドウで「Chrome タブ」または「画面全体」を選び、音声共有にチェックを入れてください。', 'info');
+            preAcquiredStream = await this.audioService.acquireDisplayStream(() => {
+              if (this.isStarting && !this.isRecording) {
+                displayShareStoppedDuringConnect = true;
+                this.log('info', '接続待機中にユーザーにより画面・音声共有が停止されました。');
+                return;
+              }
+              this.log('info', 'ユーザーにより画面・音声共有が停止されました。');
+              this.stopRecording();
+            });
+          }
+
+          this.log('info', `Gemini Live WebSocket へ接続試行中... (モデル: ${this.liveModel})`);
           await this.geminiClient.connect(this.apiKey, this.direction, this.liveModel, this.systemInstruction, {
             recognitionProfile: this.recognitionProfile,
             partnerLang: this.partnerLang,
             customLangs: this.customLangs
           });
+          liveSocketConnected = true;
 
-          const isDisplay = this.audioSource === 'display';
-          this.log('info', isDisplay ? '🖥️ タブ・PC音声キャプチャ開始 (16kHz PCM)...' : '🎤 マイク音声取得開始 (Anti-Aliased 16kHz)...');
           if (isDisplay) {
-            this.showToast('共有ウィンドウで「タブの音声も共有」にチェックを入れてください。', 'info');
+            const tracks = typeof preAcquiredStream?.getAudioTracks === 'function'
+              ? preAcquiredStream.getAudioTracks()
+              : [];
+            const hasEndedTrack = tracks.length > 0 && tracks.every((t) => t.readyState === 'ended');
+            if (displayShareStoppedDuringConnect || hasEndedTrack) {
+              const stopErr = new Error('接続中に画面・音声共有が停止されました。');
+              stopErr.isDisplayCaptureError = true;
+              stopErr.displayCaptureCode = 'stopped-during-connect';
+              throw stopErr;
+            }
+          }
+
+          if (!isDisplay) {
+            this.log('info', '🎤 マイク音声取得開始 (Anti-Aliased 16kHz)...');
           }
           this.audioService.setVadMode(this.vadMode);
           await this.audioService.start(
@@ -7829,10 +7921,12 @@ class App {
               this.stopRecording();
             },
             {
+              preAcquiredStream,
               onStreamEnd: () => this.geminiClient.sendAudioStreamEnd(),
               onVadState: (vadRes) => this._updateVadBadge(vadRes)
             }
           );
+          preAcquiredStream = null;
 
           this.activeEngine = 'gemini-live';
           this.elEngineBadge.textContent = 'Gemini Live';
@@ -7845,18 +7939,35 @@ class App {
           liveConnected = true;
           this.log('success', 'Gemini Live WebSocket 音声認識がアクティブになりました。');
         } catch (liveErr) {
-          this.log('warn', `Gemini Live 接続失敗: ${liveErr.message}`);
+          if (preAcquiredStream) {
+            try { preAcquiredStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+            preAcquiredStream = null;
+          }
           try { this.audioService.stop(); } catch (e) {}
           try { this.geminiClient.disconnect(); } catch (e) {}
 
+          if (liveErr && liveErr.isDisplayCaptureError) {
+            this.log('warn', `画面・音声共有エラー: ${liveErr.message}`);
+            throw liveErr;
+          }
+
+          if (liveSocketConnected && isDisplay) {
+            this.log('warn', `音声キャプチャ開始失敗: ${liveErr.message}`);
+            throw new Error(`音声キャプチャの開始に失敗しました（Web Audio / タブ音声処理）: ${liveErr.message}`);
+          }
+
+          this.log('warn', `Gemini Live 接続失敗: ${liveErr.message}`);
           if (this.engineMode === 'gemini-live') throw liveErr;
+          if (isDisplay) {
+            throw new Error(`タブ・PC音声キャプチャは Gemini Live API で動作します（Web Speech API 非対応）。APIキー・選択モデル・ネットワークをご確認ください。詳細: ${liveErr.message}`);
+          }
           this.log('info', '自動フォールバック: ブラウザ標準音声認識 (Web Speech API) を起動します...');
         }
       }
 
       if (!liveConnected) {
         if (this.audioSource === 'display') {
-          throw new Error('タブ・PC音声キャプチャは Gemini Live API で動作します。Gemini APIキーおよびネットワーク設定をご確認ください。');
+          throw new Error('タブ・PC音声キャプチャは Gemini Live API で動作します。Gemini APIキー・選択モデル・ネットワーク設定をご確認ください。');
         }
         if (!this.webSpeechService.isSupported()) {
           throw new Error('ブラウザの音声認識APIが利用できません。Chrome または Edge でアクセスしてください。');
@@ -7903,7 +8014,12 @@ class App {
       this._refreshMicDevices();
       this._updateStatus('recording');
       this._updateUIState();
-      this.showToast('音声認識と自動翻訳を開始しました。マイクに向かって話してください。', 'success');
+      this.showToast(
+        this.audioSource === 'display'
+          ? 'タブ・PC音声の認識と自動翻訳を開始しました。'
+          : '音声認識と自動翻訳を開始しました。マイクに向かって話してください。',
+        'success'
+      );
     } catch (err) {
       console.error('Failed to start session:', err);
       this.log('error', `起動処理失敗: ${err.message}`);
@@ -8727,7 +8843,7 @@ class App {
       if (result?.legacyFallback) {
         this.log(
           'warn',
-          'デプロイ済みのGAS Web Appが旧バージョンのため、後方互換モードでサマリー一覧を別Googleドキュメントに書き込みました（最新の code.gs v3.7.0 へ更新すると見出し・ヘッダ付きで整形されます）。'
+          'デプロイ済みのGAS Web Appが旧バージョンのため、後方互換モードでサマリー一覧を別Googleドキュメントに書き込みました（最新の code.gs v3.8.0 へ更新すると見出し・ヘッダ付きで整形されます）。'
         );
       }
 
@@ -9059,6 +9175,7 @@ class App {
         ConfigManager.set(K.VAD_MODE, c.vm || 'auto');
         ConfigManager.set(K.ENGINE_MODE, c.em || 'auto');
         ConfigManager.set(K.LIVE_MODEL, c.lm || DEFAULT_SETTINGS.DEFAULT_LIVE_MODEL);
+        ConfigManager.set(K.LIVE_MODEL_MIGRATED_V380, 'true');
         ConfigManager.set(K.AUTO_SAVE, String(Boolean(c.as)));
         ConfigManager.set(K.DOC_MODE, c.dm || 'new');
         ConfigManager.set(K.FOLDER_ID, c.f || DEFAULT_SETTINGS.DEFAULT_FOLDER_ID);
@@ -9101,6 +9218,7 @@ class App {
         for (const [field, storageKey] of legacyMap) {
           if (config[field]) ConfigManager.set(storageKey, String(config[field]));
         }
+        if (config.liveModel) ConfigManager.set(K.LIVE_MODEL_MIGRATED_V380, 'true');
         if (config.contextWindow !== undefined) ConfigManager.set(K.CONTEXT_WINDOW, String(config.contextWindow));
         if (config.summaryCustomMin !== undefined) ConfigManager.set(K.SUMMARY_CUSTOM_MIN, String(config.summaryCustomMin));
         if (config.translationCustomPrompt !== undefined) ConfigManager.set(K.TRANSLATION_CUSTOM_PROMPT, String(config.translationCustomPrompt));

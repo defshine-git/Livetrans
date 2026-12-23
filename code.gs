@@ -1,6 +1,6 @@
 /**
  * code.gs - Google Apps Script Backend for Gemini Live Multilingual Transcriber
- * Version: 3.7.0 (Separate Multi-Summary Docs Export + Transcript Separation + Multilingual Backend)
+ * Version: 3.8.0 (Gemini Transcribe Live 1 Default + Separate Multi-Summary Docs Export + Multilingual Backend)
  * 
  * 主な機能:
  * 1. doPost(e): 翻訳ログ保存 (action: 'save' / 'saveToGoogleDoc') および 多言語バックアップ翻訳 (action: 'translate')
@@ -14,7 +14,7 @@
 var DEFAULT_CONFIG = {
   SPREADSHEET_ID: '1LaCapvqgu-qQUXuMyGNqiqvbSl5TjWhFt4EOllcvON0', // Audit_Terminology_Database
   OUTPUT_FOLDER_ID: '15THrUI5WmO-aQIV7Nr5345jZEBOKDb8f',       // Audit_Transcripts Folder
-  LIVE_TRANSCRIBE_MODEL: 'models/gemini-3.5-transcribe-live',
+  LIVE_TRANSCRIBE_MODEL: 'models/gemini-transcribe-live-1',
   TRANSLATE_MODEL: 'gemini-3.5-flash-lite'
 };
 
@@ -160,7 +160,7 @@ function doPost(e) {
         spreadsheetId: config.SPREADSHEET_ID,
         authRequired: !!(config.SECRET_TOKEN && config.SECRET_TOKEN.trim() !== ''),
         authPassed: true,
-        version: '3.7.0',
+        version: '3.8.0',
         timestamp: new Date().toISOString()
       });
     } else {
@@ -184,7 +184,7 @@ function doGet(e) {
   return createJsonResponse({
     status: 'ok',
     service: 'Multilingual Transcriber Backend',
-    version: '3.7.0',
+    version: '3.8.0',
     outputFolderId: config.OUTPUT_FOLDER_ID,
     spreadsheetId: config.SPREADSHEET_ID,
     authEnabled: !!(config.SECRET_TOKEN && config.SECRET_TOKEN.trim() !== ''),
