@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>Multilingual Transcriber - 多言語音声認識・文脈翻訳システム</title>
   <meta name="description" content="Gemini Live API (日英最優先＋ヒンディー/ウルドゥー雑談補足・85+多言語自動認識) および Web Speech API に対応した音声認識・長文文脈翻訳・任意範囲サマリーWebアプリ">
-  <link rel="stylesheet" href="style.css?v=3.9.0">
+  <link rel="stylesheet" href="style.css?v=3.9.1">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚓</text></svg>">
 </head>
 <body>
@@ -301,7 +301,7 @@
             <div class="summary-bar-left">
               <span class="summary-bar-title">📝 会話サマリー</span>
               <div id="summary-mode-toggle" class="summary-mode-toggle" role="group" aria-label="サマリーモード切替">
-                <button type="button" id="btn-summary-mode-check" class="summary-mode-btn is-active" data-summary-mode="live-check" title="打ち合わせ進行中に聞き漏らしや誤解がないか Gemini 3.5 Flash-Lite (low) で高速・低コストにチェックします">⚡ 進行中チェック</button>
+                <button type="button" id="btn-summary-mode-check" class="summary-mode-btn is-active" data-summary-mode="live-check" title="打ち合わせ進行中に聞き漏らしや誤解がないか Gemini Helium (low) で高速・高精度にチェックします">⚡ 進行中チェック</button>
                 <button type="button" id="btn-summary-mode-minutes" class="summary-mode-btn" data-summary-mode="minutes" title="打ち合わせ後の振り返り・議事録用サマリーを作成します（標準: Gemini Helium / 切替で Neon・Flex半額も選択可）">📋 議事録用</button>
               </div>
               <div class="summary-range-group">
@@ -538,7 +538,7 @@
             <div id="usage-cost-breakdown" class="usage-cost-breakdown">APIリクエスト実行後にモデル別のトークン消費・推定料金（参考値）を表示します。</div>
           </div>
           <div id="diag-log" class="diag-log-content">
-            <div class="log-line log-info">[準備完了] アプリケーションが初期化されました (v3.9.0 - Gemini Helium 標準化・APIコスト＆キャッシュ最適化・Live 120秒無音対策版)。</div>
+            <div class="log-line log-info">[準備完了] アプリケーションが初期化されました (v3.9.1 - Gemini Helium 進行中チェック[low]対応・APIコスト＆キャッシュ最適化・Live 120秒無音対策版)。</div>
           </div>
         </div>
       </section>
@@ -742,6 +742,6 @@
     <div id="toast-container" class="toast-container"></div>
   </div>
 
-  <script src="app.js?v=3.9.0"></script>
+  <script src="app.js?v=3.9.1"></script>
 </body>
 </html>

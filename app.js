@@ -854,7 +854,7 @@ global.QRCode = QRCode;
 
 /**
  * app.js - Optimized Frontend Architecture for Multilingual Transcriber
- * Version: 3.9.0 (Gemini Helium Default + API Cost/Cache Optimization + Live 120s Inactivity & GoAway Resilience)
+ * Version: 3.9.1 (Gemini Helium low Live-Check + API Cost/Cache Optimization + Live 120s Inactivity & GoAway Resilience)
  *
  * Modules:
  *  1. Constants & Shared Utilities (Multilingual registry, Code-switch detection, Pricing, CustomVocabulary, UsageCostTracker)
@@ -865,7 +865,7 @@ global.QRCode = QRCode;
  *  5. GeminiLiveClient (Tiered EN/JA + HI/UR & 85+ multilingual setup, customVocabulary, GoAway & 120s inactivity resilience)
  *  6. GeminiTextClient (Shared Gemini REST + Interactions API client with cache_control:off, Flex 50% OFF + Standard fallback)
  *  7. TranslationService (FIFO queue, compressed context, minimal thinking, multilingual & JA-to-JA polish)
- *  8. buildTranscriptContextBlock, SummaryService (Flash-Lite live-check / Helium-Neon minutes + Flex) & TranscriptChatService (Prefix-cached Helium)
+ *  8. buildTranscriptContextBlock, SummaryService (Helium low live-check / Helium-Neon minutes + Flex) & TranscriptChatService (Prefix-cached Helium)
  *  9. GasStorageClient (Google Docs transcript & summary sync + GAS multilingual fallback)
  * 10. LongFormUtteranceBuffer (Real-time original display + code-switch-safe chunking + Urdu/RTL punctuation)
  * 11. App (Modular UI controller with concurrency locks, 2-tab AI Assist, Usage/Cost diagnostics & DOM bounds)
@@ -874,7 +874,7 @@ global.QRCode = QRCode;
 // ==========================================
 // 1. Constants & Shared Utilities
 // ==========================================
-const APP_VERSION = '3.9.0';
+const APP_VERSION = '3.9.1';
 
 const DEFAULT_SETTINGS = Object.freeze({
   DEFAULT_FOLDER_ID: '15THrUI5WmO-aQIV7Nr5345jZEBOKDb8f',
@@ -903,8 +903,8 @@ const DEFAULT_SETTINGS = Object.freeze({
     'gemini-3.8-flash'
   ]),
   GEMINI_SUMMARY_LIVE_MODELS: Object.freeze([
-    'gemini-3.5-flash-lite',
     'gemini-helium',
+    'gemini-4-hydrogen',
     'gemini-3.8-flash'
   ]),
   GEMINI_CHAT_MODELS: Object.freeze([
@@ -5064,9 +5064,9 @@ class SummaryService {
       models: targetModels,
       cacheKey: targetCacheKey,
       thinkingLevel: targetThinkingLevel,
-      maxOutputTokens: isMinutesMode ? 65536 : 8192,
+      maxOutputTokens: 65536,
       timeoutMs: effectiveServiceTier === 'flex' ? 180000 : 90000,
-      disableCacheWrite: isMinutesMode,
+      disableCacheWrite: true,
       serviceTier: effectiveServiceTier,
       logTag: 'Summary'
     });
@@ -6065,7 +6065,7 @@ class App {
     }, 15000);
     this.log(
       'info',
-      `初期化完了 (v${APP_VERSION})。Gemini Helium 標準化・Flash-Lite 進行中チェック・プレフィックスキャッシュ＆Flex半額対応・Live 120秒無音対策・推定APIコスト可視化が有効です。`
+      `初期化完了 (v${APP_VERSION})。Gemini Helium 標準化（進行中チェック low / 議事録 medium）・プレフィックスキャッシュ＆Flex半額対応・Live 120秒無音対策・推定APIコスト可視化が有効です。`
     );
   }
 
@@ -8229,7 +8229,7 @@ class App {
     const isMinutesMode = effectiveMode === 'minutes';
     const summaryModelLabel = isMinutesMode
       ? (this.minutesModel === 'neon' ? 'Gemini 4 Neon' : 'Gemini Helium')
-      : 'Gemini 3.5 Flash-Lite';
+      : 'Gemini Helium';
     const summaryThinkLabel = isMinutesMode
       ? DEFAULT_SETTINGS.SUMMARY_THINKING_LEVEL
       : DEFAULT_SETTINGS.SUMMARY_LIVE_THINKING_LEVEL;
@@ -10013,7 +10013,7 @@ class App {
       if (result?.legacyFallback) {
         this.log(
           'warn',
-          'デプロイ済みのGAS Web Appが旧バージョンのため、後方互換モードでサマリー一覧を別Googleドキュメントに書き込みました（最新の code.gs v3.9.0 へ更新すると見出し・ヘッダ付きで整形されます）。'
+          'デプロイ済みのGAS Web Appが旧バージョンのため、後方互換モードでサマリー一覧を別Googleドキュメントに書き込みました（最新の code.gs v3.9.1 へ更新すると見出し・ヘッダ付きで整形されます）。'
         );
       }
 
