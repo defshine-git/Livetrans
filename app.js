@@ -854,7 +854,7 @@ global.QRCode = QRCode;
 
 /**
  * app.js - Optimized Frontend Architecture for Multilingual Transcriber
- * Version: 3.9.1 (Gemini Helium low Live-Check + API Cost/Cache Optimization + Live 120s Inactivity & GoAway Resilience)
+ * Version: 3.9.2 (Summary Elapsed Seconds Log + 5-Min Periodic Token Usage Log + Gemini Helium Optimization)
  *
  * Modules:
  *  1. Constants & Shared Utilities (Multilingual registry, Code-switch detection, Pricing, CustomVocabulary, UsageCostTracker)
@@ -874,7 +874,7 @@ global.QRCode = QRCode;
 // ==========================================
 // 1. Constants & Shared Utilities
 // ==========================================
-const APP_VERSION = '3.9.1';
+const APP_VERSION = '3.9.2';
 
 const DEFAULT_SETTINGS = Object.freeze({
   DEFAULT_FOLDER_ID: '15THrUI5WmO-aQIV7Nr5345jZEBOKDb8f',
@@ -5057,6 +5057,7 @@ class SummaryService {
       : DEFAULT_SETTINGS.SUMMARY_LIVE_THINKING_LEVEL;
     const effectiveServiceTier = (isMinutesMode && useFlex) ? 'flex' : 'standard';
 
+    const startedAt = Date.now();
     const res = await this.textClient.generateText({
       apiKey,
       systemInstruction,
@@ -5070,6 +5071,8 @@ class SummaryService {
       serviceTier: effectiveServiceTier,
       logTag: 'Summary'
     });
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    const elapsedSecStr = (elapsedMs / 1000).toFixed(1);
 
     let cleanedSummary = res.text.trim();
     const firstHeadingMatch = cleanedSummary.match(/^#{1,6}\s+/m);
@@ -5090,12 +5093,14 @@ class SummaryService {
       metaParts.push('Flex半額');
     }
     const thinkInfo = metaParts.length > 0 ? ` [${metaParts.join(' / ')}]` : '';
-    this.log('success', `Gemini (${res.model}${thinkInfo}) サマリー生成完了 [${modeTag}] (${rangeLabel} / ${lineCount}件)`);
+    this.log('success', `Gemini (${res.model}${thinkInfo}) サマリー生成完了 [${modeTag}] (${rangeLabel} / ${lineCount}件 / 所要: ${elapsedSecStr}秒)`);
     return {
       summary: cleanedSummary,
       model: res.model,
       thinkingLevel: res.thinkingLevel || null,
-      serviceTier: res.serviceTier || 'standard'
+      serviceTier: res.serviceTier || 'standard',
+      elapsedMs,
+      elapsedSec: Number(elapsedSecStr)
     };
   }
 }
@@ -6034,6 +6039,10 @@ class App {
     this.timelineFilter = 'all';
     this._recStartedAt = 0;
     this._recTimerInterval = null;
+    this._activeConversationMs = 0;
+    this._activeSegmentStartedAt = 0;
+    this._nextUsageLogMinute = 5;
+    this._lastUsageLogSnapshot = null;
     this._wakeLockSentinel = null;
     this._scrollRafPending = false;
     this._lastDraftJson = '';
@@ -6801,6 +6810,7 @@ class App {
 
     this.elBtnResetUsageStats?.addEventListener('click', () => {
       this.usageTracker.reset(true);
+      this._lastUsageLogSnapshot = this._captureUsageSnapshot();
       this.log('info', '今セッションのトークン消費・推定APIコスト集計をリセットしました。');
       this.showToast('トークン・推定APIコスト集計をリセットしました。', 'info');
     });
@@ -7603,9 +7613,94 @@ class App {
     this._wakeLockSentinel = null;
   }
 
+  _captureUsageSnapshot() {
+    const s = this.usageTracker.getSummary();
+    const byModel = {};
+    for (const m of (s.models || [])) {
+      byModel[m.model] = {
+        inputTokens: Math.round(m.inputTokens || 0),
+        cachedTokens: Math.round(m.cachedTokens || 0),
+        outputTokens: Math.round(m.outputTokens || 0),
+        thoughtTokens: Math.round(m.thoughtTokens || 0),
+        costUsd: Number(m.costUsd) || 0
+      };
+    }
+    return {
+      totalInputTokens: s.totalInputTokens,
+      totalCachedTokens: s.totalCachedTokens,
+      totalOutputTokens: s.totalOutputTokens,
+      totalThoughtTokens: s.totalThoughtTokens,
+      totalUsd: s.totalUsd,
+      byModel
+    };
+  }
+
+  _getActiveConversationMs() {
+    const runningMs = (this.isRecording && !this.isPaused && this._activeSegmentStartedAt > 0)
+      ? Math.max(0, Date.now() - this._activeSegmentStartedAt)
+      : 0;
+    return this._activeConversationMs + runningMs;
+  }
+
+  _logPeriodicTokenUsage(milestoneMin) {
+    const cur = this._captureUsageSnapshot();
+    const prev = this._lastUsageLogSnapshot || {
+      totalInputTokens: 0,
+      totalCachedTokens: 0,
+      totalOutputTokens: 0,
+      totalThoughtTokens: 0,
+      totalUsd: 0,
+      byModel: {}
+    };
+
+    const deltaIn = Math.max(0, cur.totalInputTokens - prev.totalInputTokens);
+    const deltaCached = Math.max(0, cur.totalCachedTokens - prev.totalCachedTokens);
+    const deltaOut = Math.max(0, cur.totalOutputTokens - prev.totalOutputTokens);
+    const deltaThought = Math.max(0, cur.totalThoughtTokens - prev.totalThoughtTokens);
+    const deltaUsd = Math.max(0, cur.totalUsd - prev.totalUsd);
+    const deltaJpy = deltaUsd * USD_TO_JPY_RATE;
+    const totalJpy = cur.totalUsd * USD_TO_JPY_RATE;
+
+    const fmtTok = (n) => this._formatTokensCompact(n);
+    const fmtJpy = (y) => (y >= 10 ? `${Math.round(y)}円` : `${y.toFixed(1)}円`);
+    const cachedNote = deltaCached > 0 ? ` (うちキャッシュ ${fmtTok(deltaCached)})` : '';
+    const thoughtNote = deltaThought > 0 ? ` (うち思考 ${fmtTok(deltaThought)})` : '';
+
+    const modelParts = [];
+    for (const [modelId, curM] of Object.entries(cur.byModel)) {
+      const prevM = prev.byModel[modelId] || { inputTokens: 0, outputTokens: 0 };
+      const dIn = Math.max(0, curM.inputTokens - prevM.inputTokens);
+      const dOut = Math.max(0, curM.outputTokens - prevM.outputTokens);
+      if (dIn > 0 || dOut > 0) {
+        modelParts.push(`${modelId}: 入${fmtTok(dIn)}/出${fmtTok(dOut)}`);
+      }
+    }
+    const breakdownStr = modelParts.length > 0 ? ` ｜ 内訳: ${modelParts.join(', ')}` : '';
+
+    this.log(
+      'info',
+      `[Token 5分定期] 会話 ${milestoneMin}分経過 ｜ 直近5分: 入力 ${fmtTok(deltaIn)}tok${cachedNote} / 出力 ${fmtTok(deltaOut)}tok${thoughtNote} ($${deltaUsd.toFixed(4)} / 約${fmtJpy(deltaJpy)}) ｜ 累計: 入力 ${fmtTok(cur.totalInputTokens)}tok / 出力 ${fmtTok(cur.totalOutputTokens)}tok ($${cur.totalUsd.toFixed(4)} / 約${fmtJpy(totalJpy)})${breakdownStr}`
+    );
+    this._lastUsageLogSnapshot = cur;
+  }
+
+  _checkPeriodicUsageLog() {
+    if (!this.isRecording || this.isPaused) return;
+    const activeMinutes = Math.floor(this._getActiveConversationMs() / 60000);
+    if (activeMinutes >= this._nextUsageLogMinute) {
+      const milestoneMin = Math.floor(activeMinutes / 5) * 5;
+      this._nextUsageLogMinute = milestoneMin + 5;
+      this._logPeriodicTokenUsage(milestoneMin);
+    }
+  }
+
   _startRecTimer() {
     this._stopRecTimer();
     this._recStartedAt = Date.now();
+    this._activeConversationMs = 0;
+    this._activeSegmentStartedAt = this._recStartedAt;
+    this._nextUsageLogMinute = 5;
+    this._lastUsageLogSnapshot = this._captureUsageSnapshot();
     if (this.elRecTimer) this.elRecTimer.style.display = 'inline-flex';
     this._updateRecTimerDisplay();
     this._recTimerInterval = setInterval(() => this._updateRecTimerDisplay(), 1000);
@@ -7617,6 +7712,10 @@ class App {
       this._recTimerInterval = null;
     }
     this._recStartedAt = 0;
+    this._activeConversationMs = 0;
+    this._activeSegmentStartedAt = 0;
+    this._nextUsageLogMinute = 5;
+    this._lastUsageLogSnapshot = null;
     if (this.elRecTimer) this.elRecTimer.style.display = 'none';
     if (this.elMiniTimer) this.elMiniTimer.textContent = '00:00';
   }
@@ -7630,6 +7729,7 @@ class App {
     if (this.elMiniTimer) {
       this.elMiniTimer.textContent = formatted;
     }
+    this._checkPeriodicUsageLog();
   }
 
   _isNearTimelineTop() {
@@ -8312,7 +8412,8 @@ class App {
         markdown: result.summary,
         model: result.model || '',
         thinkingLevel: result.thinkingLevel || '',
-        serviceTier: result.serviceTier || 'standard'
+        serviceTier: result.serviceTier || 'standard',
+        elapsedSec: typeof result.elapsedSec === 'number' ? result.elapsedSec : null
       };
 
       this.summaryHistory.unshift(entry);
@@ -8330,7 +8431,8 @@ class App {
     } catch (err) {
       if (startEpoch !== this._sessionEpoch) return null;
       console.error('Summary generation failed:', err);
-      this.log('error', `サマリー生成失敗: ${err.message}`);
+      const failElapsedSec = ((Date.now() - nowMs) / 1000).toFixed(1);
+      this.log('error', `サマリー生成失敗 (所要: ${failElapsedSec}秒): ${err.message}`);
       if (this.elSummaryContent) {
         this.elSummaryContent.className = 'summary-content';
         this.elSummaryContent.textContent = `⚠️ サマリー生成に失敗しました: ${err.message}`;
@@ -9199,6 +9301,7 @@ class App {
 
     if (this.isPaused) {
       this.isPaused = false;
+      this._activeSegmentStartedAt = Date.now();
       this.elLivePreview.style.display = 'flex';
       if (this.activeEngine === 'gemini-live') {
         this.audioService.resume();
@@ -9232,6 +9335,10 @@ class App {
       this.utteranceBuffer._notifyDisplay();
       this.showToast('翻訳を再開しました。', 'info');
     } else {
+      if (this._activeSegmentStartedAt > 0) {
+        this._activeConversationMs += Math.max(0, Date.now() - this._activeSegmentStartedAt);
+        this._activeSegmentStartedAt = 0;
+      }
       const isLiveEngine = this.activeEngine === 'gemini-live';
       if (isLiveEngine) {
         this.audioService.pause();
@@ -10013,7 +10120,7 @@ class App {
       if (result?.legacyFallback) {
         this.log(
           'warn',
-          'デプロイ済みのGAS Web Appが旧バージョンのため、後方互換モードでサマリー一覧を別Googleドキュメントに書き込みました（最新の code.gs v3.9.1 へ更新すると見出し・ヘッダ付きで整形されます）。'
+          'デプロイ済みのGAS Web Appが旧バージョンのため、後方互換モードでサマリー一覧を別Googleドキュメントに書き込みました（最新の code.gs v3.9.2 へ更新すると見出し・ヘッダ付きで整形されます）。'
         );
       }
 

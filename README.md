@@ -1,4 +1,4 @@
-# Multilingual Transcriber - 多言語音声認識・文脈翻訳システム (v3.9.1)
+# Multilingual Transcriber - 多言語音声認識・文脈翻訳システム (v3.9.2)
 
 Google Gemini Live API（`models/gemini-transcribe-live-1` 既定／`customVocabulary` 専門用語バイアス・120秒無音タイムアウト＆`GoAway`自動耐性付き）およびブラウザ標準音声認識（Web Speech API）に対応した、国際会議・ビジネス雑談・日本語会議・現地監査向けの**多言語リアルタイム文字起こし・省コスト長文文脈翻訳／日本語清書・Gemini Helium サマリー（進行中チェック low / 議事録 medium・Flex半額対応）・プレフィックスキャッシュ最適化AIチャット相談・推定APIコスト可視化・ローカル/Googleドキュメント議事録出力Webアプリケーション**です。
 
@@ -13,7 +13,7 @@ Google Gemini Live API（`models/gemini-transcribe-live-1` 既定／`customVocab
 3. [使用方法](#-使用方法)
 4. [実戦活用 Tips](#-実戦活用-tips)
 5. [ファイル構成](#️-ファイル構成)
-6. [更新履歴（v1.0.0 〜 v3.9.1 時系列）](#-更新履歴v100--v391-時系列)
+6. [更新履歴（v1.0.0 〜 v3.9.2 時系列）](#-更新履歴v100--v392-時系列)
 
 ---
 
@@ -152,7 +152,7 @@ Google Gemini Live API（`models/gemini-transcribe-live-1` 既定／`customVocab
 ### ステップ 5：Googleドキュメント自動保存のセットアップ（任意）
 Googleドキュメントへの直接保存を使いたい場合は、同梱の `code.gs` を Google Apps Script としてデプロイします。
 1. [Google Apps Script](https://script.google.com/) で「新しいプロジェクト」を作成し、`code.gs` の中身を貼り付けて保存します。
-   - ※ 旧バージョンの `code.gs` がデプロイされている状態でも後方互換フォールバックにより保存できますが、独立した全サマリードキュメント出力（`saveSummaries`：見出し・作成日時・対象文字起こし範囲ヘッダ付き整形）や `ja-to-ja-polish` 設定表記を使う場合は最新の `code.gs` (v3.9.1) に貼り替えて「デプロイを管理 ＞ 編集 ＞ 新しいバージョン」で更新してください。
+   - ※ 旧バージョンの `code.gs` がデプロイされている状態でも後方互換フォールバックにより保存できますが、独立した全サマリードキュメント出力（`saveSummaries`：見出し・作成日時・対象文字起こし範囲ヘッダ付き整形）や `ja-to-ja-polish` 設定表記を使う場合は最新の `code.gs` (v3.9.2) に貼り替えて「デプロイを管理 ＞ 編集 ＞ 新しいバージョン」で更新してください。
 2. （任意）プロジェクトの設定 ＞ **スクリプト プロパティ** に以下を設定すると、既定フォルダや認証トークンを固定できます：
    - `OUTPUT_FOLDER_ID`: 保存先GoogleドライブのフォルダID
    - `SECRET_TOKEN`: 不正アクセス防止用の任意の合言葉文字列
@@ -203,12 +203,12 @@ Googleドキュメントへの直接保存を使いたい場合は、同梱の `
 | **`index.html`** | アプリケーション画面構造（ミニLIVEバー、未保存復元バナー、すっきり整理された操作パネル、`ja-to-ja-polish` 切替、詳細折りたたみ設定、AIアシスト2タブ［全サマリー独立出力ボタン付きサマリー出力 / AIチャット相談］、ライブ原語表示、検索/フィルタ・文字起こし専用ローカル出力付きタイムライン、認識プロファイル統合済み設定/QRモーダル） |
 | **`app.js`** | フロントエンド統合ロジック（埋め込みQR生成器、設定/下書き自動保存、Wake Lock、Pre-Gain適応VAD［`eco`・デジタル音源最適化］、16kHz音響処理、Gemini Live WS［`customVocabulary`・`GoAway`・120秒無音スリープ自動復帰］、Interactions API［`cache_control:off`・`service_tier:flex`］＆標準フォールバック、圧縮文脈翻訳・日本語清書、Helium `low` 進行中チェック／Helium・Neon議事録／プレフィックスキャッシュAIチャット、推定APIコスト計測、全サマリー独立MD/Docs出力、CSV/MD/TXT出力、GAS同期） |
 | **`style.css`** | 多言語フォントスタック、RTL/LTR双方向レンダリング、2タブAIアシスト／Flex半額トグル／チャット推論セレクタ／診断パネル内APIコストバー装飾、ライト/ダークテーマ変数、文字サイズプリセット、PC 2カラム／モバイル1カラム対応レスポンシブスタイルシート |
-| **`code.gs`** | Google Apps Script バックエンド（v3.9.1：既定 Live モデル `gemini-transcribe-live-1`、文字起こし専用Googleドキュメント同期 `save`、作成順ヘッダ付き全サマリー独立Googleドキュメント同期 `saveSummaries`、`ja-to-ja-polish` ラベル対応、フォルダ振り分け、共有トークン認証、用語集連携、`LanguageApp` 多言語フォールバック翻訳） |
+| **`code.gs`** | Google Apps Script バックエンド（v3.9.2：既定 Live モデル `gemini-transcribe-live-1`、文字起こし専用Googleドキュメント同期 `save`、作成順ヘッダ付き全サマリー独立Googleドキュメント同期 `saveSummaries`、`ja-to-ja-polish` ラベル対応、フォルダ振り分け、共有トークン認証、用語集連携、`LanguageApp` 多言語フォールバック翻訳） |
 | **`README.md`** | 機能一覧・制限事項・操作マニュアル・実戦Tips・全バージョン更新履歴（本書） |
 
 ---
 
-## 📜 更新履歴（v1.0.0 〜 v3.9.1 時系列）
+## 📜 更新履歴（v1.0.0 〜 v3.9.2 時系列）
 
 ### **v1.0.0**（2026-09-14）— 初版リリース（日英リアルタイム自動翻訳プロトタイプ）
 - `Gemini Live 日英・英日リアルタイム自動翻訳` として初版公開。
@@ -368,7 +368,13 @@ Googleドキュメントへの直接保存を使いたい場合は、同梱の `
 - **11. リアルタイム消費トークン・キャッシュヒット率・推定APIコスト（USD / JPY）可視化パネル**:
   - 診断パネル上部に `UsageCostTracker` 連動の推定コストバー（合計 USD / 約◯円・キャッシュヒット率・モデル別内訳・リセットボタン）を新設。
 
-### **v3.9.1**（2026-12-27・最新版）— `⚡ 進行中チェック` の `gemini-helium`（`low`）化＆キャッシュ書込OFF適用
+### **v3.9.1**（2026-12-27）— `⚡ 進行中チェック` の `gemini-helium`（`low`）化＆キャッシュ書込OFF適用
 - **`⚡ 進行中チェック`（`live-check`）を `gemini-helium`（`thinkingLevel: 'low'`）へ変更**:
   - `DEFAULT_SETTINGS.GEMINI_SUMMARY_LIVE_MODELS` を `['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash']` へ更新し、リアルタイムの聞き漏らし・誤解確認でも Gemini 4 Helium の高い文脈理解・否定極性判定を維持しつつ `low` 推論で高速出力。
   - `live-check` にも `maxOutputTokens: 65536` および `disableCacheWrite: true`（`cache_control: { mode: 'off' }`・エラー時は標準 `:generateContent` へ自動フォールバック）を適用し、単発実行時の不要なキャッシュ書込課金を回避。
+
+### **v3.9.2**（2026-12-27・最新版）— サマリー所要秒数ログ＆会話5分ごとの定期トークン入出力量ログ出力
+- **サマリー生成の所要秒数ログ出力**:
+  - `SummaryService.generateSummary` および `App.generateSummary` でサマリー生成の完了時・失敗時の所要秒数（`所要: X.X秒`）を動作ログへ出力するよう対応。
+- **会話5分ごとのトークン入出力量 定期ログ出力（`[Token 5分定期]`）**:
+  - 録音中の実会話時間（一時停止中は計測一時停止）を追跡し、5分・10分・15分…の節目ごとに直近5分間の入力/キャッシュ/出力/思考トークン増分・モデル別内訳・推定コスト（USD / JPY）およびセッション累計を動作ログへ定期出力。
