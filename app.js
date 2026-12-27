@@ -854,27 +854,27 @@ global.QRCode = QRCode;
 
 /**
  * app.js - Optimized Frontend Architecture for Multilingual Transcriber
- * Version: 3.8.0 (Gemini Transcribe Live 1 Default + Display Audio Pre-Acquire Fix + Active Text Model Fallbacks)
+ * Version: 3.9.0 (Gemini Helium Default + API Cost/Cache Optimization + Live 120s Inactivity & GoAway Resilience)
  *
  * Modules:
- *  1. Constants & Shared Utilities (Multilingual registry, Code-switch detection, Minutes templates, Base64 UTF-8)
+ *  1. Constants & Shared Utilities (Multilingual registry, Code-switch detection, Pricing, CustomVocabulary, UsageCostTracker)
  *  2. ConfigManager (localStorage persistence)
- *  2.5. VoiceActivityDetector (Pre-Gain VAD with Minimum Statistics noise floor)
+ *  2.5. VoiceActivityDetector (Pre-Gain VAD with eco preset, digital-source tuning & Minimum Statistics noise floor)
  *  3. AudioCaptureService (Anti-aliased 16kHz PCM, far-field boost, iPad/iOS unlock)
  *  4. WebSpeechService (Multilingual Web Speech API fallback)
- *  5. GeminiLiveClient (Tiered EN/JA + HI/UR & 85+ multilingual setup, single `audio` stream, auto-reconnect x5)
- *  6. GeminiTextClient (Shared Gemini REST cascade client with isolated cache, multi-turn & Gemini 4 thinkingLevel support)
- *  7. TranslationService (FIFO queue, multilingual & Hinglish/Urdu code-switching, JA-to-JA polish, prior-context continuity)
- *  8. buildTranscriptContextBlock, SummaryService (Hydrogen/Neon minutes / Hydrogen live-check) & TranscriptChatService (Hydrogen xhigh)
+ *  5. GeminiLiveClient (Tiered EN/JA + HI/UR & 85+ multilingual setup, customVocabulary, GoAway & 120s inactivity resilience)
+ *  6. GeminiTextClient (Shared Gemini REST + Interactions API client with cache_control:off, Flex 50% OFF + Standard fallback)
+ *  7. TranslationService (FIFO queue, compressed context, minimal thinking, multilingual & JA-to-JA polish)
+ *  8. buildTranscriptContextBlock, SummaryService (Flash-Lite live-check / Helium-Neon minutes + Flex) & TranscriptChatService (Prefix-cached Helium)
  *  9. GasStorageClient (Google Docs transcript & summary sync + GAS multilingual fallback)
  * 10. LongFormUtteranceBuffer (Real-time original display + code-switch-safe chunking + Urdu/RTL punctuation)
- * 11. App (Modular UI controller with concurrency locks, 2-tab AI Assist & DOM bounds)
+ * 11. App (Modular UI controller with concurrency locks, 2-tab AI Assist, Usage/Cost diagnostics & DOM bounds)
  */
 
 // ==========================================
 // 1. Constants & Shared Utilities
 // ==========================================
-const APP_VERSION = '3.8.0';
+const APP_VERSION = '3.9.0';
 
 const DEFAULT_SETTINGS = Object.freeze({
   DEFAULT_FOLDER_ID: '15THrUI5WmO-aQIV7Nr5345jZEBOKDb8f',
@@ -884,35 +884,320 @@ const DEFAULT_SETTINGS = Object.freeze({
   DEFAULT_RECOGNITION_PROFILE: 'ja-en-hi-ur',
   DEFAULT_PARTNER_LANG: 'en',
   DEFAULT_CUSTOM_LANGS: Object.freeze(['ja', 'en', 'hi', 'ur', 'bn']),
+  DEFAULT_CONTEXT_WINDOW: 3,
   GEMINI_TEXT_MODELS: Object.freeze([
     'gemini-3.5-flash-lite',
+    'gemini-helium',
     'gemini-3.8-flash',
     'gemini-3.6-flash'
   ]),
   GEMINI_SUMMARY_MODELS: Object.freeze([
+    'gemini-helium',
     'gemini-4-hydrogen',
     'gemini-3.8-flash'
   ]),
   GEMINI_SUMMARY_NEON_MODELS: Object.freeze([
     'gemini-4-neon',
+    'gemini-helium',
     'gemini-4-hydrogen',
     'gemini-3.8-flash'
   ]),
   GEMINI_SUMMARY_LIVE_MODELS: Object.freeze([
-    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+    'gemini-helium',
     'gemini-3.8-flash'
   ]),
   GEMINI_CHAT_MODELS: Object.freeze([
+    'gemini-helium',
     'gemini-4-hydrogen',
     'gemini-3.8-flash'
   ]),
   SUMMARY_THINKING_LEVEL: 'medium',
-  CHAT_THINKING_LEVEL: 'xhigh',
+  SUMMARY_LIVE_THINKING_LEVEL: 'low',
+  CHAT_THINKING_LEVEL: 'medium',
+  TRANSLATION_THINKING_LEVEL: 'minimal',
   SUMMARY_MAX_INPUT_CHARS: 120000,
   CHAT_MAX_INPUT_CHARS: 120000,
   CHAT_MAX_HISTORY_TURNS: 10,
   MAX_LOG_LINES: 300
 });
+
+const USD_TO_JPY_RATE = 158;
+
+// 公式 Paid Tier 単価 (USD / 100万トークン, 2026年12月時点・2027-01改定反映済)
+const MODEL_PRICING_PER_1M = Object.freeze({
+  'gemini-3.5-flash-lite': Object.freeze({ input: 0.30, cachedInput: 0.03, output: 2.50, flexDiscount: 0.5 }),
+  'gemini-helium': Object.freeze({ input: 1.50, cachedInput: 0.075, output: 7.50, flexDiscount: 0.5 }),
+  'gemini-4-hydrogen': Object.freeze({ input: 1.50, cachedInput: 0.075, output: 7.50, flexDiscount: 0.5 }),
+  'gemini-4-neon': Object.freeze({ input: 3.00, cachedInput: 0.15, output: 15.00, flexDiscount: 0.5 }),
+  'gemini-3.8-flash': Object.freeze({ input: 1.50, cachedInput: 0.15, output: 7.50, flexDiscount: 0.5 }),
+  'gemini-3.6-flash': Object.freeze({ input: 1.50, cachedInput: 0.15, output: 7.50, flexDiscount: 0.5 }),
+  'gemini-transcribe-live-1': Object.freeze({ audioInput: 2.50, output: 15.00, audioTokensPerSec: 25 }),
+  'gemini-3.5-transcribe-live': Object.freeze({ audioInput: 3.50, output: 21.00, audioTokensPerSec: 25 })
+});
+
+// 分野別の専門用語辞書 (gemini-transcribe-live-1 の customVocabulary バイアス用)
+const CATEGORY_CUSTOM_VOCABULARY = Object.freeze({
+  Common: Object.freeze([]),
+  Casual: Object.freeze([]),
+  HKC: Object.freeze([
+    'HKC', 'Hong Kong Convention', 'IHM', 'SRFP', 'SRP', 'DASR', 'SOC', 'IRRC', 'IMO', 'MEPC',
+    'EU-SRR', 'HSE', 'HAZMAT', 'PPE', 'asbestos', 'PCB', 'TBT', 'ODS', 'PFOS', 'HBCDD',
+    'dry dock', 'slipway', 'impermeable floor', 'drainage system', 'gas-free', 'hot work',
+    'ship recycling', 'ClassNK', 'NK', '香港条約', '有害物質一覧表', 'シップリサイクル'
+  ]),
+  'EU-SRR': Object.freeze([
+    'EU-SRR', 'European List', 'EMSA', 'IHM', 'SRFP', 'SRP', 'Ready for Recycling',
+    'HKC', 'IMO', 'MEPC', 'HSE', 'HAZMAT', 'PFOS', 'HBCDD', 'asbestos', 'PCB', 'TBT',
+    'impermeable floor', 'leachate', 'downstream waste management', 'ClassNK', '有害物質一覧表'
+  ]),
+  HSE: Object.freeze([
+    'HSE', 'PPE', 'JSA', 'PTW', 'LOTO', 'MSDS', 'SDS', 'TLV', 'PEL', 'LEL', 'OEL',
+    'confined space', 'hot work', 'gas-free', 'fall arrest', 'scaffolding', 'crane inspection',
+    'first aid', 'near miss', 'risk assessment', 'asbestos', 'HAZMAT', 'KY活動', 'ヒヤリハット', '保護具'
+  ]),
+  IHM: Object.freeze([
+    'IHM', 'Inventory of Hazardous Materials', 'Part I', 'Part II', 'Part III',
+    'MD', 'SDoC', 'VSCP', 'HKC', 'EU-SRR', 'MEPC', 'IMO', 'asbestos', 'PCB', 'TBT',
+    'ODS', 'PFOS', 'HBCDD', 'heavy metals', 'radioactive', 'sampling', 'ClassNK',
+    '有害物質一覧表', '材料宣言書', '適合宣言書'
+  ])
+});
+
+function buildCustomVocabulary({ category = 'Common', customPrompt = '', systemInstruction = '', maxTerms = 150 } = {}) {
+  const seen = new Set();
+  const terms = [];
+  const cap = Math.max(1, Math.min(1000, Number(maxTerms) || 150));
+
+  const addTerm = (raw) => {
+    if (terms.length >= cap) return;
+    const cleaned = String(raw || '').trim().replace(/^["'「『（(【\[]+|["'」』）)】\]]+$/g, '').trim();
+    if (!cleaned || cleaned.length < 2 || cleaned.length > 48) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    terms.push(cleaned);
+  };
+
+  const catTerms = CATEGORY_CUSTOM_VOCABULARY[category] || [];
+  for (const t of catTerms) addTerm(t);
+
+  const extractFromFreeText = (src) => {
+    const text = String(src || '').trim();
+    if (!text) return;
+    // 1. 引用符内の語句（「...」「『...』」「"..."」— 開始・終了括弧を厳密に対応付け）
+    const quotedRe = /「([^「」\r\n]{2,36})」|『([^『』\r\n]{2,36})』|"([^"\r\n]{2,36})"/g;
+    let m;
+    while ((m = quotedRe.exec(text)) !== null) {
+      addTerm(m[1] || m[2] || m[3]);
+    }
+    // 2. 大文字略語・英数字コード（例: HKC, EU-SRR, ISO9001, API, GAS, B2B）
+    const acronymRe = /\b[A-Z][A-Z0-9]{1,}(?:[-/][A-Z0-9]{1,})*\b/g;
+    while ((m = acronymRe.exec(text)) !== null) {
+      if (!/^(OK|NO|OR|IN|ON|AT|TO|BY|IF|AS|IS|IT|BE|DO|SO|OF|UP|AN|THE|AND|FOR|NOT|ONLY|ALL|ANY|NEVER|ALWAYS|STRICT|HIGHEST|PRIORITY|OVERRIDE|ACTIVE|PROFILE|GUIDANCE)$/.test(m[0])) {
+        addTerm(m[0]);
+      }
+    }
+  };
+
+  extractFromFreeText(customPrompt);
+  if (systemInstruction && !isDefaultOrLegacySystemInstruction(systemInstruction)) {
+    extractFromFreeText(systemInstruction);
+  }
+
+  return terms;
+}
+
+class UsageCostTracker {
+  constructor() {
+    this.onChangeCallback = null;
+    this.reset(false);
+  }
+
+  _normalizeModelId(modelName) {
+    return String(modelName || 'unknown').replace(/^models\//i, '').trim().toLowerCase();
+  }
+
+  _ensureModelBucket(modelId) {
+    if (!this.byModel[modelId]) {
+      this.byModel[modelId] = {
+        model: modelId,
+        requests: 0,
+        flexRequests: 0,
+        inputTokens: 0,
+        cachedTokens: 0,
+        outputTokens: 0,
+        thoughtTokens: 0,
+        audioSeconds: 0,
+        costUsd: 0
+      };
+    }
+    return this.byModel[modelId];
+  }
+
+  _getPricing(modelId) {
+    if (MODEL_PRICING_PER_1M[modelId]) return MODEL_PRICING_PER_1M[modelId];
+    if (/helium/i.test(modelId)) return MODEL_PRICING_PER_1M['gemini-helium'];
+    if (/neon/i.test(modelId)) return MODEL_PRICING_PER_1M['gemini-4-neon'];
+    if (/hydrogen/i.test(modelId)) return MODEL_PRICING_PER_1M['gemini-4-hydrogen'];
+    if (/flash-lite/i.test(modelId)) return MODEL_PRICING_PER_1M['gemini-3.5-flash-lite'];
+    if (/transcribe-live-1/i.test(modelId)) return MODEL_PRICING_PER_1M['gemini-transcribe-live-1'];
+    if (/transcribe-live/i.test(modelId)) return MODEL_PRICING_PER_1M['gemini-3.5-transcribe-live'];
+    return { input: 1.50, cachedInput: 0.15, output: 7.50, flexDiscount: 0.5 };
+  }
+
+  recordTextUsage({
+    model,
+    inputTokens = 0,
+    cachedTokens = 0,
+    outputTokens = 0,
+    thoughtTokens = 0,
+    serviceTier = 'standard'
+  } = {}) {
+    const modelId = this._normalizeModelId(model);
+    const bucket = this._ensureModelBucket(modelId);
+    const pricing = this._getPricing(modelId);
+    const isFlex = serviceTier === 'flex';
+    const tierMult = isFlex ? (pricing.flexDiscount || 0.5) : 1.0;
+
+    const safeInput = Math.max(0, Number(inputTokens) || 0);
+    const safeCached = Math.min(safeInput, Math.max(0, Number(cachedTokens) || 0));
+    const nonCachedInput = Math.max(0, safeInput - safeCached);
+    const safeOutput = Math.max(0, Number(outputTokens) || 0);
+    const safeThought = Math.max(0, Number(thoughtTokens) || 0);
+
+    const inputRate = (pricing.input || 0) * tierMult;
+    const cachedRate = (pricing.cachedInput !== undefined ? pricing.cachedInput : (pricing.input || 0) * 0.1) * tierMult;
+    const outputRate = (pricing.output || 0) * tierMult;
+
+    const reqCostUsd =
+      (nonCachedInput / 1_000_000) * inputRate +
+      (safeCached / 1_000_000) * cachedRate +
+      (safeOutput / 1_000_000) * outputRate;
+
+    bucket.requests += 1;
+    if (isFlex) bucket.flexRequests += 1;
+    bucket.inputTokens += safeInput;
+    bucket.cachedTokens += safeCached;
+    bucket.outputTokens += safeOutput;
+    bucket.thoughtTokens += safeThought;
+    bucket.costUsd += reqCostUsd;
+
+    this._notify();
+    return { costUsd: reqCostUsd, totalUsd: this.getSummary().totalUsd };
+  }
+
+  recordLiveAudioMs(model, durationMs) {
+    const ms = Math.max(0, Number(durationMs) || 0);
+    if (ms <= 0) return;
+    const modelId = this._normalizeModelId(model);
+    const bucket = this._ensureModelBucket(modelId);
+    const pricing = this._getPricing(modelId);
+    const secs = ms / 1000;
+    const audioTokens = secs * (pricing.audioTokensPerSec || 25);
+    const audioRate = pricing.audioInput || 2.50;
+
+    bucket.audioSeconds += secs;
+    bucket.inputTokens += audioTokens;
+    bucket.costUsd += (audioTokens / 1_000_000) * audioRate;
+    this._notifyThrottled();
+  }
+
+  recordLiveOutputText(model, text) {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    const modelId = this._normalizeModelId(model);
+    const bucket = this._ensureModelBucket(modelId);
+    const pricing = this._getPricing(modelId);
+    // 日本語・CJK文字は約1.2文字/tok、英数字は約4文字/tokとして概算
+    const cjkChars = (clean.match(/[\u3000-\u9fff\uac00-\ud7af]/g) || []).length;
+    const otherChars = Math.max(0, clean.length - cjkChars);
+    const estTokens = Math.max(1, Math.ceil(cjkChars * 0.85 + otherChars / 4));
+    const outRate = pricing.output || 15.00;
+
+    bucket.requests += 1;
+    bucket.outputTokens += estTokens;
+    bucket.costUsd += (estTokens / 1_000_000) * outRate;
+    this._notifyThrottled();
+  }
+
+  getSummary() {
+    let totalUsd = 0;
+    let totalInputTokens = 0;
+    let totalCachedTokens = 0;
+    let totalOutputTokens = 0;
+    let totalThoughtTokens = 0;
+    let textInputTokens = 0;
+    const models = Object.values(this.byModel)
+      .sort((a, b) => b.costUsd - a.costUsd)
+      .map((b) => {
+        totalUsd += b.costUsd;
+        totalInputTokens += b.inputTokens;
+        totalCachedTokens += b.cachedTokens;
+        totalOutputTokens += b.outputTokens;
+        totalThoughtTokens += b.thoughtTokens;
+        if (!/transcribe-live/i.test(b.model)) {
+          textInputTokens += b.inputTokens;
+        }
+        return { ...b, costJpy: b.costUsd * USD_TO_JPY_RATE };
+      });
+
+    const cacheHitPct = textInputTokens > 0
+      ? Math.round((totalCachedTokens / textInputTokens) * 100)
+      : null;
+
+    return {
+      totalUsd,
+      totalJpy: totalUsd * USD_TO_JPY_RATE,
+      totalInputTokens: Math.round(totalInputTokens),
+      totalCachedTokens: Math.round(totalCachedTokens),
+      totalOutputTokens: Math.round(totalOutputTokens),
+      totalThoughtTokens: Math.round(totalThoughtTokens),
+      cacheHitPct,
+      models
+    };
+  }
+
+  reset(notify = true) {
+    this.byModel = {};
+    this._lastNotifyAt = 0;
+    if (this._trailingNotifyTimer) {
+      clearTimeout(this._trailingNotifyTimer);
+      this._trailingNotifyTimer = null;
+    }
+    if (notify) this._notify();
+  }
+
+  _notifyThrottled() {
+    const now = Date.now();
+    const elapsed = now - this._lastNotifyAt;
+    if (elapsed >= 1500) {
+      if (this._trailingNotifyTimer) {
+        clearTimeout(this._trailingNotifyTimer);
+        this._trailingNotifyTimer = null;
+      }
+      this._notify();
+    } else if (!this._trailingNotifyTimer) {
+      this._trailingNotifyTimer = setTimeout(() => {
+        this._trailingNotifyTimer = null;
+        this._notify();
+      }, Math.max(50, 1500 - elapsed));
+    }
+  }
+
+  _notify() {
+    this._lastNotifyAt = Date.now();
+    if (this._trailingNotifyTimer) {
+      clearTimeout(this._trailingNotifyTimer);
+      this._trailingNotifyTimer = null;
+    }
+    if (typeof this.onChangeCallback === 'function') {
+      try {
+        this.onChangeCallback(this.getSummary());
+      } catch (e) {}
+    }
+  }
+}
 
 const DEFAULT_MINUTES_TEMPLATES = Object.freeze([
   Object.freeze({
@@ -1890,6 +2175,7 @@ class ConfigManager {
     TRANSLATION_CUSTOM_PROMPT: 'glt_translation_custom_prompt',
     TRANSLATION_PROMPT_OPEN: 'glt_translation_prompt_open',
     CONTEXT_WINDOW: 'glt_context_window',
+    CONTEXT_WINDOW_MIGRATED_V390: 'glt_context_window_migrated_v390',
     SUMMARY_MODE: 'glt_summary_mode',
     SUMMARY_RANGE: 'glt_summary_range',
     SUMMARY_CUSTOM_MIN: 'glt_summary_custom_min',
@@ -1943,14 +2229,25 @@ class VoiceActivityDetector {
   static PRESETS = Object.freeze({
     auto: {
       label: '自動 (標準)',
-      preRollMs: 450,
-      hangoverMs: 1800,
+      preRollMs: 300,
+      hangoverMs: 1100,
       minRms: 0.006,
       onsetMult: 2.2,
       sustainMult: 1.45,
       onsetFrames: 1,
       minVoiceRatio: 0.25,
       maxNoiseFloor: 0.12
+    },
+    eco: {
+      label: '省コスト (厳密カット)',
+      preRollMs: 250,
+      hangoverMs: 800,
+      minRms: 0.008,
+      onsetMult: 2.5,
+      sustainMult: 1.60,
+      onsetFrames: 2,
+      minVoiceRatio: 0.30,
+      maxNoiseFloor: 0.14
     },
     sensitive: {
       label: '敏感 (小声・遠距離)',
@@ -1983,7 +2280,26 @@ class VoiceActivityDetector {
 
   constructor(mode = 'auto') {
     this.mode = VoiceActivityDetector.PRESETS[mode] ? mode : 'auto';
+    this.isDigitalSource = false;
     this.reset(true);
+  }
+
+  setDigitalSource(isDigital) {
+    this.isDigitalSource = Boolean(isDigital);
+  }
+
+  _getEffectiveConfig() {
+    const base = VoiceActivityDetector.PRESETS[this.mode] || VoiceActivityDetector.PRESETS.auto;
+    if (this.mode === 'auto' && this.isDigitalSource) {
+      // タブ・PC音声などのクリーンなデジタル音源は無音フロアが極めて低いため余韻を短縮して課金を削減
+      return {
+        ...base,
+        preRollMs: Math.min(base.preRollMs, 250),
+        hangoverMs: Math.min(base.hangoverMs, 850),
+        minRms: Math.max(base.minRms, 0.007)
+      };
+    }
+    return base;
   }
 
   setMode(mode) {
@@ -2044,7 +2360,7 @@ class VoiceActivityDetector {
       };
     }
 
-    const cfg = VoiceActivityDetector.PRESETS[this.mode] || VoiceActivityDetector.PRESETS.auto;
+    const cfg = this._getEffectiveConfig();
     const frameMs = Math.max(10, chunkDurationMs || 42.67);
     const maxPreRollFrames = Math.max(2, Math.ceil(cfg.preRollMs / frameMs));
     const minWindowFrames = Math.max(20, Math.ceil(2800 / frameMs)); // 約2.8秒の最小値追跡窓
@@ -2362,6 +2678,7 @@ class AudioCaptureService {
     this.onVolumeCallback = onVolume;
     this.onStreamEndCallback = vadHooks.onStreamEnd || null;
     this.onVadStateCallback = vadHooks.onVadState || null;
+    this.vad.setDigitalSource(sourceType === 'display');
     this.vad.reset(true);
     this._lastVadUiState = null;
     this._lastVadUiUpdateAt = 0;
@@ -2826,15 +3143,22 @@ class GeminiLiveClient {
     this.recognitionProfile = DEFAULT_SETTINGS.DEFAULT_RECOGNITION_PROFILE;
     this.partnerLang = DEFAULT_SETTINGS.DEFAULT_PARTNER_LANG;
     this.customLangs = [...DEFAULT_SETTINGS.DEFAULT_CUSTOM_LANGS];
+    this.customVocabulary = [];
     this.modelName = DEFAULT_SETTINGS.DEFAULT_LIVE_MODEL;
     this.isConnected = false;
     this.isSetupComplete = false;
     this.isReconnecting = false;
     this.manualDisconnect = false;
+    this._isPausedSession = false;
+    this._idleDormant = false;
+    this._isVadSilent = false;
+    this._pendingAudioStreamEnd = false;
+    this._lastClientActivityAt = 0;
     this.reconnectAttempt = 0;
     this.chunkQueue = [];
     this.systemInstruction = null;
     this._fallbackEmptyLangCodes = false;
+    this._fallbackNoCustomVocab = false;
 
     this._connectResolve = null;
     this._connectReject = null;
@@ -2850,6 +3174,8 @@ class GeminiLiveClient {
     this.onReconnectingCallback = null;
     this.onReconnectedCallback = null;
     this.onDisconnectCallback = null;
+    this.onDormantStateCallback = null;
+    this.onAudioDispatchedCallback = null;
     this.onLogCallback = null;
   }
 
@@ -2862,11 +3188,12 @@ class GeminiLiveClient {
   _getSetupSignature() {
     return JSON.stringify({
       codes: this._resolveLanguageCodes(),
-      inst: this._buildEffectiveSystemInstruction()
+      inst: this._buildEffectiveSystemInstruction(),
+      vocab: this._fallbackNoCustomVocab ? [] : (this.customVocabulary || [])
     });
   }
 
-  updateRecognitionSettings({ direction, recognitionProfile, partnerLang, customLangs, systemInstruction } = {}) {
+  updateRecognitionSettings({ direction, recognitionProfile, partnerLang, customLangs, systemInstruction, customVocabulary } = {}) {
     const prevSig = this._getSetupSignature();
     if (direction !== undefined) this.direction = direction;
     if (recognitionProfile !== undefined && RECOGNITION_PROFILES[recognitionProfile]) {
@@ -2881,9 +3208,16 @@ class GeminiLiveClient {
     if (systemInstruction !== undefined) {
       this.systemInstruction = systemInstruction || DEFAULT_SYSTEM_INSTRUCTION;
     }
+    if (Array.isArray(customVocabulary)) {
+      const normalizedVocab = customVocabulary.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 1000);
+      if (JSON.stringify(normalizedVocab) !== JSON.stringify(this.customVocabulary)) {
+        this.customVocabulary = normalizedVocab;
+        this._fallbackNoCustomVocab = false;
+      }
+    }
 
     const nextSig = this._getSetupSignature();
-    if (prevSig !== nextSig && this.isConnected && this.ws && !this.isReconnecting) {
+    if (prevSig !== nextSig && this.isConnected && this.ws && !this.isReconnecting && !this._isPausedSession && !this._idleDormant) {
       this.log(
         'info',
         `認識設定変更 (プロファイル: ${this.recognitionProfile} / 方向: ${this.direction}) をエンジンへ即時反映するためシームレス再接続します...`
@@ -2894,7 +3228,7 @@ class GeminiLiveClient {
         })
         .catch((err) => {
           this.log('warn', `設定切替に伴う再接続失敗: ${err.message}`);
-          if (!this.manualDisconnect) {
+          if (!this.manualDisconnect && !this._isPausedSession) {
             this._startAutoReconnectLoop(err.closeCode || 1006, err.message);
           }
         });
@@ -2912,6 +3246,17 @@ class GeminiLiveClient {
 
   _isNonRetryableCloseCode(code) {
     return code === 1007 || code === 1008;
+  }
+
+  _isInactivityClose(code, reason = '') {
+    if (code !== 1008) return false;
+    const reasonStr = String(reason || '');
+    if (/inactiv|409|aborted|idle|timeout/i.test(reasonStr)) return true;
+    // 接続確立後、100秒以上クライアント音声送信がない状態での 1008 は 120秒無音タイムアウトとみなす
+    if (this._lastClientActivityAt > 0 && (Date.now() - this._lastClientActivityAt) >= 100000) {
+      return true;
+    }
+    return false;
   }
 
   _enqueueChunk(base64Pcm) {
@@ -2933,8 +3278,12 @@ class GeminiLiveClient {
     if (Array.isArray(options.customLangs) && options.customLangs.length > 0) {
       this.customLangs = options.customLangs.map((c) => normalizeLangCode(c)).filter(Boolean);
     }
-    if (!preserveQueue && !options._retryingEmptyLangCodes) {
+    if (Array.isArray(options.customVocabulary)) {
+      this.customVocabulary = options.customVocabulary.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 1000);
+    }
+    if (!preserveQueue && !options._retryingEmptyLangCodes && !options._retryingNoCustomVocab) {
       this._fallbackEmptyLangCodes = false;
+      this._fallbackNoCustomVocab = false;
     }
 
     return new Promise((resolve, reject) => {
@@ -2943,11 +3292,14 @@ class GeminiLiveClient {
       this.modelName = this._normalizeModelName(modelName);
       this.systemInstruction = systemInstruction || DEFAULT_SYSTEM_INSTRUCTION;
       this.manualDisconnect = false;
+      this._isPausedSession = false;
+      this._idleDormant = false;
       this.isSetupComplete = false;
       this.isConnected = false;
       if (!preserveQueue) {
         this.chunkQueue = [];
         this.reconnectAttempt = 0;
+        this._pendingAudioStreamEnd = false;
       }
 
       this._cleanupTimeout();
@@ -2987,7 +3339,7 @@ class GeminiLiveClient {
       }, 10000);
 
       socket.onopen = () => {
-        if (this.ws !== socket || this.manualDisconnect) {
+        if (this.ws !== socket || this.manualDisconnect || this._isPausedSession) {
           try { socket.close(); } catch (e) {}
           return;
         }
@@ -2996,12 +3348,12 @@ class GeminiLiveClient {
       };
 
       socket.onmessage = async (event) => {
-        if (this.ws !== socket || this.manualDisconnect) return;
+        if (this.ws !== socket || this.manualDisconnect || this._isPausedSession) return;
         let raw = event.data;
         if (event.data instanceof Blob) {
           raw = await event.data.text();
         }
-        if (this.ws !== socket || this.manualDisconnect) return;
+        if (this.ws !== socket || this.manualDisconnect || this._isPausedSession) return;
         this._handleServerMessage(raw);
       };
 
@@ -3022,27 +3374,57 @@ class GeminiLiveClient {
         this.ws = null;
 
         if (this._connectReject) {
-          // 特定のBCP-47言語コードがサーバー側で拒否された場合 (1007)、自動言語識別 (languageCodes: []) で1回だけ自動リトライ
-          if (
-            event.code === 1007 &&
-            !this._fallbackEmptyLangCodes &&
-            this._resolveLanguageCodes().length > 0 &&
-            !this.manualDisconnect
-          ) {
-            this.log(
-              'warn',
-              '指定BCP-47言語コードの一部が非対応のため (Code: 1007)、自動言語識別 (languageCodes: []) に切り替えて即時再接続します...'
-            );
-            this._fallbackEmptyLangCodes = true;
-            const pendingResolve = this._connectResolve;
-            const pendingReject = this._connectReject;
-            this._connectResolve = null;
-            this._connectReject = null;
-            this.connect(this.apiKey, this.direction, this.modelName, this.systemInstruction, {
-              preserveQueue,
-              _retryingEmptyLangCodes: true
-            }).then(pendingResolve, pendingReject);
-            return;
+          if (event.code === 1007 && !this.manualDisconnect) {
+            const reasonStr = String(event.reason || '');
+            const isLangOnlyError = /language/i.test(reasonStr) && !/vocab/i.test(reasonStr);
+            const canRetryLang = !this._fallbackEmptyLangCodes && this._resolveLanguageCodes().length > 0;
+            const supportsVocab = !/gemini-3\.5-transcribe-live/i.test(String(this.modelName || ''));
+            const canRetryVocab = supportsVocab && !this._fallbackNoCustomVocab && Array.isArray(this.customVocabulary) && this.customVocabulary.length > 0;
+
+            const retryWithoutLangCodes = () => {
+              this.log(
+                'warn',
+                '指定BCP-47言語コードの一部が非対応のため (Code: 1007)、自動言語識別 (languageCodes: []) に切り替えて即時再接続します...'
+              );
+              this._fallbackEmptyLangCodes = true;
+              const pendingResolve = this._connectResolve;
+              const pendingReject = this._connectReject;
+              this._connectResolve = null;
+              this._connectReject = null;
+              this.connect(this.apiKey, this.direction, this.modelName, this.systemInstruction, {
+                preserveQueue,
+                _retryingEmptyLangCodes: true
+              }).then(pendingResolve, pendingReject);
+            };
+
+            const retryWithoutVocab = () => {
+              this.log(
+                'warn',
+                'customVocabulary 指定がサーバー側で拒否されたため (Code: 1007)、用語バイアスを外して即時再接続します...'
+              );
+              this._fallbackNoCustomVocab = true;
+              const pendingResolve = this._connectResolve;
+              const pendingReject = this._connectReject;
+              this._connectResolve = null;
+              this._connectReject = null;
+              this.connect(this.apiKey, this.direction, this.modelName, this.systemInstruction, {
+                preserveQueue,
+                _retryingNoCustomVocab: true
+              }).then(pendingResolve, pendingReject);
+            };
+
+            if (isLangOnlyError && canRetryLang) {
+              retryWithoutLangCodes();
+              return;
+            }
+            if (canRetryVocab) {
+              retryWithoutVocab();
+              return;
+            }
+            if (canRetryLang) {
+              retryWithoutLangCodes();
+              return;
+            }
           }
 
           let errorMsg = `接続が切断されました (Code: ${event.code})`;
@@ -3060,9 +3442,18 @@ class GeminiLiveClient {
           return;
         }
 
-        if (this.manualDisconnect || this.isReconnecting) return;
+        if (this.manualDisconnect || this.isReconnecting || this._isPausedSession) return;
 
         if (wasEstablished) {
+          // 120秒無音タイムアウト (1008 / inactivity) は致命的エラーにせずスリープ待機状態へ移行（次の発話で自動復帰）
+          if (this._isInactivityClose(event.code, event.reason)) {
+            this._idleDormant = true;
+            this.log('info', '無音待機が2分を超過したため Live 接続をスリープ状態にしました（次の発話検知時に自動再接続します）。');
+            if (this.onDormantStateCallback) {
+              this.onDormantStateCallback(true);
+            }
+            return;
+          }
           if (this._isNonRetryableCloseCode(event.code)) {
             this.log('error', `回復不能な切断コード (${event.code}) のため自動再接続を中止します。`);
             if (this.onDisconnectCallback) {
@@ -3104,14 +3495,14 @@ class GeminiLiveClient {
   _startSessionResumptionTimer() {
     this._clearSessionTimer();
     this._sessionTimer = setTimeout(async () => {
-      if (this.manualDisconnect || this.isReconnecting) return;
+      if (this.manualDisconnect || this.isReconnecting || this._isPausedSession || this._idleDormant) return;
       this.log('info', 'Gemini Live 10分セッション制限に伴う自動シームレス再接続を実行します...');
       try {
         await this._seamlessReconnect();
         this.log('success', 'シームレス再接続完了。セッションが継続更新されました。');
       } catch (err) {
         this.log('warn', `セッション定期更新失敗 (${err.message})。自動リトライへ移行します...`);
-        if (!this.manualDisconnect) {
+        if (!this.manualDisconnect && !this._isPausedSession) {
           this._startAutoReconnectLoop(err.closeCode || 1006, err.message);
         }
       }
@@ -3119,7 +3510,7 @@ class GeminiLiveClient {
   }
 
   async _seamlessReconnect() {
-    if (this.manualDisconnect) return;
+    if (this.manualDisconnect || this._isPausedSession) return;
     this.isReconnecting = true;
     const oldSocket = this.ws;
     this.ws = null;
@@ -3146,15 +3537,104 @@ class GeminiLiveClient {
     }
   }
 
+  pauseSession() {
+    if (this.manualDisconnect) return;
+    this._isPausedSession = true;
+    this._idleDormant = false;
+    this._pendingAudioStreamEnd = false;
+    this._cleanupTimeout();
+    this._clearSessionTimer();
+    this._clearReconnectTimer();
+    this.isReconnecting = false;
+
+    const pendingReject = this._connectReject;
+    this._connectResolve = null;
+    this._connectReject = null;
+
+    const oldSocket = this.ws;
+    this.ws = null;
+    if (oldSocket) {
+      if (oldSocket.readyState === WebSocket.OPEN) {
+        try { oldSocket.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } })); } catch (e) {}
+      }
+      try { oldSocket.close(); } catch (e) {}
+    }
+    this.isConnected = false;
+    this.isSetupComplete = false;
+    this.chunkQueue = [];
+    this.log('info', '一時停止に伴い Gemini Live 接続を一時クローズしました（120秒無音タイムアウト防止）。');
+    if (pendingReject) {
+      const pauseErr = new Error('一時停止により接続待機を中断しました。');
+      pauseErr.paused = true;
+      pendingReject(pauseErr);
+    }
+  }
+
+  async resumeSession() {
+    if (this.manualDisconnect || !this._isPausedSession) return;
+    this._isPausedSession = false;
+    this._idleDormant = false;
+    this._pendingAudioStreamEnd = false;
+    this.isReconnecting = true;
+    this.log('info', '一時停止解除に伴い Gemini Live へ再接続しています...');
+    try {
+      await this.connect(this.apiKey, this.direction, this.modelName, this.systemInstruction, { preserveQueue: true });
+      if (this.manualDisconnect || this._isPausedSession) {
+        this.isReconnecting = false;
+        return;
+      }
+      this.isReconnecting = false;
+      this.reconnectAttempt = 0;
+      this.log('success', '一時停止からの Gemini Live 再接続が完了しました。');
+    } catch (err) {
+      this.isReconnecting = false;
+      throw err;
+    }
+  }
+
+  _wakeFromDormant() {
+    if (!this._idleDormant || this.manualDisconnect || this._isPausedSession || this.isReconnecting) return;
+    this._idleDormant = false;
+    this.isReconnecting = true;
+    this.log('info', '発話を検知したためスリープ状態から Gemini Live へ自動再接続します...');
+    this.connect(this.apiKey, this.direction, this.modelName, this.systemInstruction, { preserveQueue: true })
+      .then(() => {
+        if (this.manualDisconnect || this._isPausedSession) {
+          this.isReconnecting = false;
+          return;
+        }
+        this.isReconnecting = false;
+        this.reconnectAttempt = 0;
+        this.log('success', 'スリープ状態からの Gemini Live 自動復帰が完了しました。');
+        if (this.onDormantStateCallback) {
+          this.onDormantStateCallback(false);
+        }
+      })
+      .catch((err) => {
+        this.isReconnecting = false;
+        if (err?.paused || this.manualDisconnect || this._isPausedSession) return;
+        const errCode = err.closeCode || 1006;
+        this.log('warn', `スリープ復帰時の再接続失敗: ${err.message}`);
+        if (this._isNonRetryableCloseCode(errCode)) {
+          this.chunkQueue = [];
+          if (this.onDisconnectCallback) {
+            this.onDisconnectCallback(errCode, err.message, false);
+          }
+          return;
+        }
+        this._startAutoReconnectLoop(errCode, err.message);
+      });
+  }
+
   _startAutoReconnectLoop(code, reason = '') {
-    if (this.manualDisconnect || this.isReconnecting) return;
+    if (this.manualDisconnect || this.isReconnecting || this._isPausedSession) return;
     this.isReconnecting = true;
     this.reconnectAttempt = 0;
     this._scheduleNextReconnect(code, reason);
   }
 
   _scheduleNextReconnect(lastCode, lastReason = '') {
-    if (this.manualDisconnect) {
+    if (this.manualDisconnect || this._isPausedSession) {
       this.isReconnecting = false;
       this._clearReconnectTimer();
       return;
@@ -3189,7 +3669,7 @@ class GeminiLiveClient {
 
     const executeAttempt = async () => {
       this._clearReconnectTimer();
-      if (this.manualDisconnect) {
+      if (this.manualDisconnect || this._isPausedSession) {
         this.isReconnecting = false;
         return;
       }
@@ -3201,6 +3681,10 @@ class GeminiLiveClient {
           this.disconnect();
           return;
         }
+        if (this._isPausedSession) {
+          this.pauseSession();
+          return;
+        }
         this.isReconnecting = false;
         const recoveredOnAttempt = this.reconnectAttempt;
         this.reconnectAttempt = 0;
@@ -3209,7 +3693,7 @@ class GeminiLiveClient {
           this.onReconnectedCallback(recoveredOnAttempt);
         }
       } catch (err) {
-        if (this.manualDisconnect) {
+        if (err?.paused || this.manualDisconnect || this._isPausedSession) {
           this.isReconnecting = false;
           return;
         }
@@ -3232,7 +3716,7 @@ class GeminiLiveClient {
 
     if (typeof window !== 'undefined') {
       this._onlineHandler = () => {
-        if (!this.manualDisconnect && this.isReconnecting && this._reconnectTimer) {
+        if (!this.manualDisconnect && !this._isPausedSession && this.isReconnecting && this._reconnectTimer) {
           this.log('info', 'ネットワーク復帰を検知しました。待機をスキップして即座に再接続を試行します...');
           executeAttempt();
         }
@@ -3243,6 +3727,10 @@ class GeminiLiveClient {
 
   disconnect() {
     this.manualDisconnect = true;
+    this._isPausedSession = false;
+    this._idleDormant = false;
+    this._isVadSilent = false;
+    this._pendingAudioStreamEnd = false;
     this._cleanupTimeout();
     this._clearSessionTimer();
     this._clearReconnectTimer();
@@ -3265,7 +3753,14 @@ class GeminiLiveClient {
   }
 
   sendAudioChunk(base64Pcm) {
-    if (this.manualDisconnect) return;
+    if (this.manualDisconnect || this._isPausedSession) return;
+    this._pendingAudioStreamEnd = false;
+
+    if (this._idleDormant) {
+      this._enqueueChunk(base64Pcm);
+      this._wakeFromDormant();
+      return;
+    }
 
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) {
       if (this.isReconnecting || (this.ws && (this.ws.readyState === WebSocket.CONNECTING || !this.isSetupComplete))) {
@@ -3280,6 +3775,17 @@ class GeminiLiveClient {
     this._dispatchChunk(base64Pcm);
   }
 
+  _estimatePcmDurationMs(base64Data) {
+    const str = String(base64Data || '');
+    if (!str) return 0;
+    let padding = 0;
+    if (str.endsWith('==')) padding = 2;
+    else if (str.endsWith('=')) padding = 1;
+    const byteLen = Math.max(0, Math.floor((str.length * 3) / 4) - padding);
+    // 16kHz * 16-bit (2 bytes/sample) mono = 32,000 bytes/sec = 32 bytes/ms
+    return byteLen / 32;
+  }
+
   _dispatchChunk(base64Data) {
     const payload = {
       realtimeInput: {
@@ -3292,6 +3798,12 @@ class GeminiLiveClient {
     try {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify(payload));
+        this._lastClientActivityAt = Date.now();
+        this._isVadSilent = false;
+        if (this.onAudioDispatchedCallback) {
+          const durationMs = this._estimatePcmDurationMs(base64Data);
+          if (durationMs > 0) this.onAudioDispatchedCallback(this.modelName, durationMs);
+        }
       }
     } catch (e) {
       console.warn('Failed to send audio chunk:', e);
@@ -3299,11 +3811,20 @@ class GeminiLiveClient {
   }
 
   sendAudioStreamEnd() {
-    if (this.manualDisconnect || !this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) {
+    if (this.manualDisconnect || this._isPausedSession) {
+      return;
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) {
+      if (this.isReconnecting || (this.ws && (this.ws.readyState === WebSocket.CONNECTING || !this.isSetupComplete))) {
+        this._pendingAudioStreamEnd = true;
+      }
       return;
     }
     try {
+      this._pendingAudioStreamEnd = false;
       this.ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+      this._lastClientActivityAt = Date.now();
+      this._isVadSilent = true;
       this.log('info', 'VAD無音遷移: audioStreamEnd 送信（末尾認識を確定し無音送信を休止）');
     } catch (e) {
       console.warn('Failed to send audioStreamEnd:', e);
@@ -3436,18 +3957,29 @@ class GeminiLiveClient {
 
     const languageCodes = this._resolveLanguageCodes();
     const effectiveInstruction = this._buildEffectiveSystemInstruction();
+    const inputAudioTranscription = { languageCodes };
+    const supportsCustomVocab = !/gemini-3\.5-transcribe-live/i.test(String(this.modelName || ''));
+    const useCustomVocab =
+      supportsCustomVocab &&
+      !this._fallbackNoCustomVocab &&
+      Array.isArray(this.customVocabulary) &&
+      this.customVocabulary.length > 0;
+    if (useCustomVocab) {
+      inputAudioTranscription.customVocabulary = this.customVocabulary.slice(0, 1000);
+    }
 
     const setupPayload = {
       setup: {
         model: this.modelName,
         generationConfig: { responseModalities: ['TEXT'] },
         systemInstruction: { parts: [{ text: effectiveInstruction }] },
-        inputAudioTranscription: { languageCodes }
+        inputAudioTranscription
       }
     };
 
     const langLabel = languageCodes.length > 0 ? languageCodes.join(', ') : 'AUTO (85+多言語自動識別)';
-    this.log('info', `Setup送信 (プロファイル: ${this.recognitionProfile} | 方向: ${this.direction} | 言語指定: ${langLabel})`);
+    const vocabNote = useCustomVocab ? ` | 専門用語バイアス: ${inputAudioTranscription.customVocabulary.length}語` : '';
+    this.log('info', `Setup送信 (プロファイル: ${this.recognitionProfile} | 方向: ${this.direction} | 言語指定: ${langLabel}${vocabNote})`);
     sock.send(JSON.stringify(setupPayload));
   }
 
@@ -3459,6 +3991,8 @@ class GeminiLiveClient {
         this.log('success', 'SetupComplete 受信。音声認識ストリーム準備完了 (audio単一送信モード)。');
         this.isConnected = true;
         this.isSetupComplete = true;
+        this._idleDormant = false;
+        this._lastClientActivityAt = Date.now();
         this._cleanupTimeout();
         this._startSessionResumptionTimer();
 
@@ -3475,6 +4009,27 @@ class GeminiLiveClient {
         while (this.chunkQueue.length > 0) {
           this._dispatchChunk(this.chunkQueue.shift());
         }
+        if (this._pendingAudioStreamEnd) {
+          this._pendingAudioStreamEnd = false;
+          this.sendAudioStreamEnd();
+        }
+        return;
+      }
+
+      const goAway = data.goAway || data.go_away;
+      if (goAway && !this.manualDisconnect && !this.isReconnecting && !this._isPausedSession) {
+        const timeLeft = goAway.timeLeft || goAway.time_left || '不明';
+        this.log('warn', `サーバーから GoAway 通知を受信しました (残り: ${timeLeft})。切断前にシームレス再接続を実行します...`);
+        this._seamlessReconnect()
+          .then(() => {
+            this.log('success', 'GoAway 通知に伴うシームレス再接続が完了しました。');
+          })
+          .catch((err) => {
+            this.log('warn', `GoAway シームレス再接続失敗 (${err.message})。自動リトライへ移行します...`);
+            if (!this.manualDisconnect && !this._isPausedSession) {
+              this._startAutoReconnectLoop(err.closeCode || 1006, err.message);
+            }
+          });
         return;
       }
 
@@ -3511,9 +4066,12 @@ class GeminiLiveClient {
 // 6. Shared Gemini Text Client (Cascade Fallback + Isolated Cache + Gemini 4 Thinking)
 // ==========================================
 class GeminiTextClient {
+  static INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
+
   constructor() {
     this._preferredModels = {};
     this.onLogCallback = null;
+    this.onUsageCallback = null;
   }
 
   get _preferredModel() {
@@ -3531,6 +4089,220 @@ class GeminiTextClient {
     }
   }
 
+  _stripModelPrefix(modelName) {
+    return String(modelName || '').replace(/^models\//i, '').trim();
+  }
+
+  _isGemini4Model(modelName) {
+    return /^gemini-(4-|helium\b)/i.test(this._stripModelPrefix(modelName));
+  }
+
+  _isGemini3Model(modelName) {
+    return /^gemini-3([.-]|$)/i.test(this._stripModelPrefix(modelName));
+  }
+
+  _normalizeThinkingLevelForModel(modelName, thinkingLevel) {
+    if (!thinkingLevel) return null;
+    const level = String(thinkingLevel).trim().toLowerCase();
+    const cleanModel = this._stripModelPrefix(modelName);
+    const isGemini4 = this._isGemini4Model(cleanModel);
+    const isGemini3 = this._isGemini3Model(cleanModel);
+    if (!isGemini4 && !isGemini3) return null;
+
+    const supportsMinimal = /^gemini-(helium\b|3\.5-flash-lite|3\.1-flash-lite|3-flash)/i.test(cleanModel);
+    if (level === 'minimal' && !supportsMinimal) return 'low';
+    if (level === 'xhigh' && !isGemini4) return 'high';
+    return level;
+  }
+
+  _extractGenerateContentUsage(data) {
+    const u = data?.usageMetadata || {};
+    const inputTokens = Number(u.promptTokenCount) || 0;
+    const cachedTokens = Number(u.cachedContentTokenCount) || 0;
+    const candTokens = Number(u.candidatesTokenCount) || 0;
+    const thoughtTokens = Number(u.thoughtsTokenCount) || 0;
+    const totalTokens = Number(u.totalTokenCount) || 0;
+    let outputTokens = candTokens + thoughtTokens;
+    if (totalTokens > 0 && inputTokens > 0 && outputTokens > (totalTokens - inputTokens)) {
+      outputTokens = Math.max(candTokens, totalTokens - inputTokens);
+    }
+    return { inputTokens, cachedTokens, outputTokens, thoughtTokens };
+  }
+
+  _extractInteractionsUsage(data) {
+    const u = data?.usage || data?.usageMetadata || {};
+    const inputTokens = Number(u.total_input_tokens ?? u.input_tokens ?? u.promptTokenCount) || 0;
+    const cachedTokens = Number(u.total_cached_tokens ?? u.cached_tokens ?? u.cachedContentTokenCount) || 0;
+    const rawOut = Number(u.total_output_tokens ?? u.output_tokens ?? u.candidatesTokenCount) || 0;
+    const thoughtTokens = Number(u.total_thought_tokens ?? u.thought_tokens ?? u.thoughtsTokenCount) || 0;
+    const totalTokens = Number(u.total_tokens ?? u.totalTokenCount) || 0;
+    let outputTokens = rawOut + thoughtTokens;
+    if (totalTokens > 0 && inputTokens > 0 && outputTokens > (totalTokens - inputTokens)) {
+      outputTokens = Math.max(rawOut, totalTokens - inputTokens);
+    }
+    return { inputTokens, cachedTokens, outputTokens, thoughtTokens };
+  }
+
+  _extractInteractionsText(data) {
+    if (!data || typeof data !== 'object') return '';
+    if (typeof data.output_text === 'string' && data.output_text.trim()) {
+      return data.output_text.trim();
+    }
+    const collectBlocks = (items) => {
+      if (!Array.isArray(items)) return '';
+      const chunks = [];
+      for (const item of items) {
+        if (!item) continue;
+        if (typeof item === 'string') {
+          chunks.push(item);
+          continue;
+        }
+        const t = String(item.type || '').toLowerCase();
+        if (t.includes('thought') || item.thought === true) continue;
+        if (typeof item.text === 'string') {
+          chunks.push(item.text);
+        } else if (typeof item.content === 'string') {
+          chunks.push(item.content);
+        } else if (Array.isArray(item.content)) {
+          const nested = collectBlocks(item.content);
+          if (nested) chunks.push(nested);
+        } else if (Array.isArray(item.parts)) {
+          const nested = collectBlocks(item.parts);
+          if (nested) chunks.push(nested);
+        }
+      }
+      return chunks.join('');
+    };
+
+    if (Array.isArray(data.outputs)) {
+      const fromOutputs = collectBlocks(data.outputs).trim();
+      if (fromOutputs) return fromOutputs;
+    }
+    if (Array.isArray(data.steps)) {
+      const modelSteps = data.steps.filter((s) => s && !String(s.type || '').toLowerCase().includes('thought'));
+      const fromSteps = collectBlocks(modelSteps).trim();
+      if (fromSteps) return fromSteps;
+    }
+    return '';
+  }
+
+  _buildInteractionsInput(prompt, contents) {
+    if (Array.isArray(contents) && contents.length > 0) {
+      return contents.map((turn) => {
+        const text = Array.isArray(turn.parts)
+          ? turn.parts.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('')
+          : String(turn.content || '');
+        return {
+          role: turn.role === 'model' ? 'model' : 'user',
+          content: text
+        };
+      });
+    }
+    return String(prompt || '');
+  }
+
+  async _callInteractionsApi({
+    apiKey,
+    modelName,
+    prompt,
+    contents,
+    systemInstruction,
+    maxOutputTokens,
+    thinkingLevel,
+    disableCacheWrite,
+    serviceTier,
+    timeoutMs,
+    signal
+  }) {
+    const isGemini4 = this._isGemini4Model(modelName);
+    const generationConfig = {
+      max_output_tokens: isGemini4
+        ? Math.max(maxOutputTokens || 0, 65536)
+        : Math.min(maxOutputTokens || 2048, 8192)
+    };
+    if (thinkingLevel) {
+      generationConfig.thinking_level = thinkingLevel;
+    }
+
+    const payload = {
+      model: modelName,
+      input: this._buildInteractionsInput(prompt, contents),
+      generation_config: generationConfig,
+      store: false
+    };
+    if (systemInstruction && String(systemInstruction).trim()) {
+      payload.system_instruction = String(systemInstruction).trim();
+    }
+    if (disableCacheWrite && isGemini4) {
+      payload.cache_control = { mode: 'off' };
+    }
+    if (serviceTier === 'flex') {
+      payload.service_tier = 'flex';
+    }
+
+    const fetchOpts = {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey.trim()
+      },
+      body: JSON.stringify(payload)
+    };
+    if (signal) fetchOpts.signal = signal;
+
+    const effectiveTimeout = serviceTier === 'flex' ? Math.max(timeoutMs, 180000) : timeoutMs;
+    const res = await fetchWithTimeout(GeminiTextClient.INTERACTIONS_URL, fetchOpts, effectiveTimeout);
+    if (signal && signal.aborted) {
+      const abortErr = new Error('リクエストがキャンセルされました。');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    if (!res.ok) {
+      const errData = await res.json().catch(() => null);
+      const errDetail = errData?.error?.message || `HTTP ${res.status}`;
+      const err = new Error(errDetail);
+      err.httpStatus = res.status;
+      throw err;
+    }
+
+    const data = await res.json();
+    if (data && typeof data.status === 'string') {
+      const st = data.status.toLowerCase();
+      if (st && st !== 'completed' && st !== 'succeeded') {
+        throw new Error(`Interactions API ステータス未完了 (${data.status})`);
+      }
+    }
+    const outText = this._extractInteractionsText(data);
+    if (!outText) {
+      throw new Error('Interactions API から空の応答を受信しました');
+    }
+    const usage = this._extractInteractionsUsage(data);
+    const resolvedTier = (typeof data?.service_tier === 'string' && data.service_tier.trim())
+      ? data.service_tier.trim().toLowerCase()
+      : (serviceTier === 'flex' ? 'flex' : 'standard');
+    return {
+      text: outText,
+      usage,
+      serviceTier: resolvedTier
+    };
+  }
+
+  _reportUsage(modelName, usage, serviceTier) {
+    if (!this.onUsageCallback || !usage) return;
+    if ((usage.inputTokens || 0) <= 0 && (usage.outputTokens || 0) <= 0) return;
+    try {
+      this.onUsageCallback({
+        model: modelName,
+        inputTokens: usage.inputTokens || 0,
+        cachedTokens: usage.cachedTokens || 0,
+        outputTokens: usage.outputTokens || 0,
+        thoughtTokens: usage.thoughtTokens || 0,
+        serviceTier: serviceTier || 'standard'
+      });
+    } catch (e) {}
+  }
+
   async generateText({
     apiKey,
     prompt = '',
@@ -3543,6 +4315,9 @@ class GeminiTextClient {
     models = null,
     cacheKey = 'translation',
     thinkingLevel = null,
+    disableCacheWrite = false,
+    serviceTier = 'standard',
+    useInteractions = false,
     signal = null
   }) {
     if (!apiKey || apiKey.trim() === '') {
@@ -3572,29 +4347,74 @@ class GeminiTextClient {
         throw abortErr;
       }
 
+      const isGemini4 = this._isGemini4Model(modelName);
+      const isGemini3 = this._isGemini3Model(modelName);
+      const appliedThinkingLevel = this._normalizeThinkingLevelForModel(modelName, thinkingLevel);
+      const shouldTryInteractions = Boolean(
+        useInteractions ||
+        serviceTier === 'flex' ||
+        (disableCacheWrite && isGemini4)
+      );
+
+      // Interactions API 優先試行（単発キャッシュ書込OFF / Flex 50% OFF 用）
+      // CORS / 429 / 503 / 非対応パラメータ等で失敗した場合は同一モデルの標準 generateContent へシームレスにフォールバック
+      if (shouldTryInteractions) {
+        try {
+          const iRes = await this._callInteractionsApi({
+            apiKey,
+            modelName,
+            prompt,
+            contents,
+            systemInstruction,
+            maxOutputTokens,
+            thinkingLevel: appliedThinkingLevel,
+            disableCacheWrite,
+            serviceTier,
+            timeoutMs,
+            signal
+          });
+          this._preferredModels[cacheKey] = modelName;
+          this._reportUsage(modelName, iRes.usage, iRes.serviceTier);
+          return {
+            text: iRes.text,
+            model: modelName,
+            thinkingLevel: appliedThinkingLevel,
+            thoughtsTokenCount: iRes.usage?.thoughtTokens || 0,
+            usage: iRes.usage,
+            serviceTier: iRes.serviceTier,
+            apiMode: 'interactions'
+          };
+        } catch (interErr) {
+          if (signal && signal.aborted) {
+            const abortErr = new Error('リクエストがキャンセルされました。');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          const interReason = interErr.name === 'AbortError'
+            ? `タイムアウト`
+            : interErr.message;
+          const modeDesc = serviceTier === 'flex' ? 'Flex推論' : 'Interactions API (cache_control:off)';
+          this.log('warn', logTag, `${modeDesc} (${modelName}) 失敗 (${interReason}) → 標準 generateContent へ自動フォールバックします`);
+        }
+      }
+
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
-      const isGemini4 = /^gemini-4-/i.test(modelName);
-      const isGemini3 = /^gemini-3\./i.test(modelName);
 
       let generationConfig;
-      let appliedThinkingLevel = null;
-
       if (isGemini4) {
-        // Gemini 4 公式仕様: temperature / topP / topK / thinkingBudget は指定せず、
+        // Gemini 4 (Helium / Hydrogen / Neon) 公式仕様: temperature / topP / topK / thinkingBudget は指定せず、
         // 思考トークン分を含む maxOutputTokens (65536) と thinkingConfig.thinkingLevel を送信
         generationConfig = {
           maxOutputTokens: Math.max(maxOutputTokens || 0, 65536)
         };
-        if (thinkingLevel) {
-          generationConfig.thinkingConfig = { thinkingLevel };
-          appliedThinkingLevel = thinkingLevel;
+        if (appliedThinkingLevel) {
+          generationConfig.thinkingConfig = { thinkingLevel: appliedThinkingLevel };
         }
       } else {
         const safeMaxTokens = Math.min(maxOutputTokens || 2048, 8192);
         generationConfig = { temperature, maxOutputTokens: safeMaxTokens };
-        if (thinkingLevel && isGemini3) {
-          generationConfig.thinkingConfig = { thinkingLevel };
-          appliedThinkingLevel = thinkingLevel;
+        if (appliedThinkingLevel && isGemini3) {
+          generationConfig.thinkingConfig = { thinkingLevel: appliedThinkingLevel };
         }
       }
 
@@ -3632,15 +4452,20 @@ class GeminiTextClient {
             .filter((p) => p && !p.thought && typeof p.text === 'string')
             .map((p) => p.text)
             .join('');
-          const thoughtsTokenCount = data.usageMetadata?.thoughtsTokenCount || 0;
+          const usage = this._extractGenerateContentUsage(data);
+          const thoughtsTokenCount = usage.thoughtTokens;
 
           if (outText.trim().length > 0) {
             this._preferredModels[cacheKey] = modelName;
+            this._reportUsage(modelName, usage, 'standard');
             return {
               text: outText.trim(),
               model: modelName,
               thinkingLevel: appliedThinkingLevel,
-              thoughtsTokenCount
+              thoughtsTokenCount,
+              usage,
+              serviceTier: 'standard',
+              apiMode: 'generateContent'
             };
           }
           const finishReason = data.candidates?.[0]?.finishReason || 'EMPTY';
@@ -3771,7 +4596,7 @@ class TranslationService {
     return ` Domain context: Maritime Ship Recycling / Safety Audit (${category}). Use accurate regulatory and technical terminology.`;
   }
 
-  _buildPrompt({ text, direction, category, srcLang, targetLang, langInfo, recognitionProfile, validContext, customPrompt }) {
+  _buildRequestParts({ text, direction, category, srcLang, targetLang, langInfo, recognitionProfile, validContext, customPrompt }) {
     const srcMeta = resolveLanguageMeta(srcLang);
     const targetMeta = resolveLanguageMeta(targetLang);
     const srcName = srcMeta.englishName || 'the source language';
@@ -3784,19 +4609,20 @@ class TranslationService {
       const sections = [];
 
       if (earlierItems.length > 0) {
+        // コスト最適化: 2つ以上前の履歴は訳文優先（未訳時のみ原文）で180文字に圧縮して送信
         const earlierLines = earlierItems.map((c, idx) => {
           const spk = c.speaker ? `[${c.speaker}] ` : '';
-          const origSnippet = this._tailSnippet(c.original, 320);
-          const transSnippet = this._tailSnippet(c.translated, 320);
-          return `  (${idx + 1}) ${spk}Original: ${origSnippet}${transSnippet ? `\n      Translation: ${transSnippet}` : ''}`;
+          const transSnippet = this._tailSnippet(c.translated, 180);
+          const origSnippet = transSnippet ? '' : this._tailSnippet(c.original, 180);
+          return `  (${idx + 1}) ${spk}${transSnippet || origSnippet}`;
         });
-        sections.push('Earlier turns (oldest to newer):\n' + earlierLines.join('\n'));
+        sections.push('Earlier turns (concise, oldest to newer):\n' + earlierLines.join('\n'));
       }
 
       if (immediatePrev) {
         const spk = immediatePrev.speaker ? `[${immediatePrev.speaker}] ` : '';
-        const origSnippet = this._tailSnippet(immediatePrev.original, 800);
-        const transSnippet = this._tailSnippet(immediatePrev.translated, 800);
+        const origSnippet = this._tailSnippet(immediatePrev.original, 480);
+        const transSnippet = this._tailSnippet(immediatePrev.translated, 480);
         sections.push(
           'Immediately preceding turn (HIGHEST PRIORITY for continuity):\n' +
           `  ${spk}Original: ${origSnippet}` +
@@ -3814,41 +4640,30 @@ class TranslationService {
 
     if (direction === 'ja-to-ja-polish') {
       const polishCustomBlock = trimmedCustomPrompt
-        ? `[Additional Theme, Terminology & Style Instructions — Reflect these proper nouns, domain terminology, and style preferences while STRICTLY obeying constraints 1–5]:\n${trimmedCustomPrompt}\n\n`
+        ? `\n[Additional Theme, Terminology & Style Instructions — Reflect these proper nouns, domain terminology, and style preferences while STRICTLY obeying constraints 1–5]:\n${trimmedCustomPrompt}`
         : '';
-      const polishContextRule = validContext.length > 0
-        ? '   - Use [Previous Conversation Context] to preserve proper nouns, terminology, omitted subjects, and logical continuity with prior Japanese turns without repeating earlier turns.\n'
-        : '';
-      return (
+      const systemInstruction =
         `You are an expert Japanese meeting editor and ASR transcript polisher.${domainHint}\n` +
         'Polish the spoken Japanese ASR transcript in [Text to Polish] into clean, natural, accurate business Japanese.\n' +
         'STRICT CONSTRAINTS:\n' +
         '1. Output ONLY the polished Japanese body text — do NOT include any preamble, explanations, notes, headings, labels, or surrounding quotes.\n' +
         '2. Remove spoken fillers (e.g., えー、あのー、まあ、えっと、そのー), meaningless stutters, and unintended word repetitions, and add appropriate Japanese punctuation (、 and 。) so the text reads smoothly.\n' +
-        '3. Based on [Previous Conversation Context] and any additional theme/terminology instructions, restore ASR homophone and phonetic misrecognitions to the intended proper nouns and domain terms.\n' +
-        polishContextRule +
+        '3. Based on [Previous Conversation Context] (when provided) and any additional theme/terminology instructions, restore ASR homophone and phonetic misrecognitions to the intended proper nouns and domain terms, preserving omitted subjects and logical continuity without repeating earlier turns.\n' +
         '4. DO NOT summarize, omit, or invent information: preserve EVERY fact, number, monetary amount, area, date/time, proper noun, and negative/exclusion polarity (e.g., 「〜しない」「不要」「対象外」「見送り」) without omission or reversal.\n' +
-        '5. If English words or technical abbreviations (e.g., HKC, IHM, EU-SRR, HSE) appear in the Japanese utterance, integrate them cleanly into natural business Japanese.\n\n' +
-        polishCustomBlock +
-        contextBlock +
-        `[Text to Polish]:\n${text}`
-      );
+        '5. If English words or technical abbreviations (e.g., HKC, IHM, EU-SRR, HSE) appear in the Japanese utterance, integrate them cleanly into natural business Japanese.' +
+        polishCustomBlock;
+
+      const prompt = `${contextBlock}[Text to Polish]:\n${text}`;
+      return { systemInstruction, prompt };
     }
 
     const longFormInstruction = targetLang === 'ja'
       ? '5. The input may contain multiple sentences or spoken ASR fragments with minor filler/stutters. Translate the ENTIRE passage as one cohesive, natural, well-structured Japanese paragraph that preserves logical flow, causality, and nuance—do NOT produce choppy literal clause-by-clause translations.\n'
       : `5. Produce fluent, natural, and well-structured ${targetName} preserving the speaker's complete meaning, tone, and logical flow.\n`;
 
-    const contextUsageInstruction = validContext.length > 0
-      ? (targetLang === 'ja'
-        ? '6. CONTEXT-AWARE JAPANESE TRANSLATION: Actively use [Previous Conversation Context] so the Japanese translation flows seamlessly from prior turns:\n' +
-          '   - Resolve ambiguous pronouns (it, they, this, that, there, the same, so, etc.) and omitted subjects/objects using the prior context, explicitly clarifying the referent in natural Japanese whenever needed for readability.\n' +
-          '   - If [Text to Translate] continues a sentence or explanation from the immediately preceding turn (e.g., due to speech segmentation), connect smoothly in logic, tense, and nuance without duplicating what was already translated.\n' +
-          '   - If the preceding turn was a question or remark by another speaker, phrase the Japanese naturally as a response or follow-up to it.\n' +
-          '   - Keep technical terminology, proper nouns, abbreviations, and register/politeness consistent with the previous Japanese translations.\n' +
-          '   - If ASR misheard a technical term in [Text to Translate], disambiguate it using the topic established in the prior context.\n'
-        : `6. CONTEXT-AWARE TRANSLATION: Use [Previous Conversation Context] to resolve pronouns, omitted subjects, and domain terminology consistently with previous turns in ${targetName}, ensuring natural continuity without re-translating prior turns.\n`)
-      : '';
+    const contextUsageInstruction = targetLang === 'ja'
+      ? '6. CONTEXT-AWARE JAPANESE TRANSLATION: When [Previous Conversation Context] is provided, actively use it so the Japanese translation flows seamlessly from prior turns (resolve pronouns/omitted subjects, connect continuations without duplicating prior turns, keep terminology and politeness consistent, and disambiguate ASR mishearings).\n'
+      : `6. CONTEXT-AWARE TRANSLATION: When [Previous Conversation Context] is provided, use it to resolve pronouns, omitted subjects, and domain terminology consistently with previous turns in ${targetName} without re-translating prior turns.\n`;
 
     const isStrictEnglishToJa = direction === 'en-to-ja';
     const isStrictJaSource = direction === 'ja-to-partner' || direction === 'ja-to-en';
@@ -3886,14 +4701,14 @@ class TranslationService {
     }
 
     const customPromptBlock = trimmedCustomPrompt
-      ? `[Additional Theme & Nuance Instructions — Follow these tone, domain, and terminology preferences while STRICTLY obeying constraints 1 and 2 (output ONLY the translation with no commentary)]:\n${trimmedCustomPrompt}\n\n`
+      ? `\n[Additional Theme & Nuance Instructions — Follow these tone, domain, and terminology preferences while STRICTLY obeying constraints 1 and 2 (output ONLY the translation with no commentary)]:\n${trimmedCustomPrompt}`
       : '';
 
     const sourceLabel = hasHiUrMix
       ? `${srcName} (with code-switched Hindi/Urdu phrases)`
       : srcName;
 
-    return (
+    const systemInstruction =
       `You are an expert multilingual consecutive/simultaneous interpreter.${domainHint}\n` +
       culturalContextLine +
       `Translate ONLY the [Text to Translate] from ${sourceLabel} into fluent, natural, and accurate ${targetName}.\n` +
@@ -3902,11 +4717,16 @@ class TranslationService {
       '2. Do not include quotes, explanations, language labels, prefixes, or notes.\n' +
       constraint3And4 +
       longFormInstruction +
-      contextUsageInstruction + '\n' +
-      customPromptBlock +
-      contextBlock +
-      `[Text to Translate]:\n${text}`
-    );
+      contextUsageInstruction +
+      customPromptBlock;
+
+    const prompt = `${contextBlock}[Text to Translate]:\n${text}`;
+    return { systemInstruction, prompt };
+  }
+
+  _buildPrompt(args) {
+    const { systemInstruction, prompt } = this._buildRequestParts(args);
+    return `${systemInstruction}\n\n${prompt}`;
   }
 
   async _executeTranslation({
@@ -3949,7 +4769,7 @@ class TranslationService {
       : [];
 
     const trimmedCustomPrompt = String(customPrompt || '').trim();
-    const prompt = this._buildPrompt({
+    const { systemInstruction, prompt } = this._buildRequestParts({
       text,
       direction,
       category,
@@ -3966,10 +4786,12 @@ class TranslationService {
       try {
         const res = await this.textClient.generateText({
           apiKey,
+          systemInstruction,
           prompt,
           temperature: 0.15,
           maxOutputTokens: 2048,
           timeoutMs: 20000,
+          thinkingLevel: DEFAULT_SETTINGS.TRANSLATION_THINKING_LEVEL,
           cacheKey: 'translation',
           logTag: isPolish ? 'Polish' : 'Translation'
         });
@@ -4153,8 +4975,9 @@ class SummaryService {
     category,
     customPrompt,
     summaryMode = 'live-check',
-    minutesModel = 'hydrogen',
+    minutesModel = 'helium',
     minutesPrompt = '',
+    useFlex = false,
     apiKey
   }) {
     if (!apiKey || apiKey.trim() === '') {
@@ -4192,14 +5015,14 @@ class SummaryService {
       roleIntro =
         'あなたは多言語会話・打ち合わせ・国際コミュニケーションに精通した優秀な議事録作成・要約アシスタントです。\n' +
         `${domainHint}\n` +
-        `以下の会話ログ（対象範囲: ${rangeLabel}）を読み、打ち合わせ後の振り返り・共有にそのまま使える正確な日本語の議事録サマリーを作成してください。\n`;
+        '提供される会話ログを読み、打ち合わせ後の振り返り・共有にそのまま使える正確な日本語の議事録サマリーを作成してください。\n';
       structureSection =
         `\n【議事録サマリーの出力構成・重点指示】\n${effectiveMinutesPrompt}\n`;
     } else {
       roleIntro =
         'あなたは進行中の会話・打ち合わせをリアルタイムで支援する優秀な会話チェック・要約アシスタントです。\n' +
         `${domainHint}\n` +
-        `以下の会話ログ（対象範囲: ${rangeLabel}）を読み、参加者が「聞き漏らしたことがないか」「誤解や認識のズレが生じていないか」を素早く確認できる日本語サマリーを作成してください。\n`;
+        '提供される会話ログを読み、参加者が「聞き漏らしたことがないか」「誤解や認識のズレが生じていないか」を素早く確認できる日本語サマリーを作成してください。\n';
       structureSection =
         '\n【進行中チェックの出力構成】\n' +
         '必ず以下のMarkdown見出し構成で簡潔・明瞭に出力してください（該当事項が全く無い見出しは省略可）：\n' +
@@ -4217,14 +5040,10 @@ class SummaryService {
       '2. 音声認識（ASR）誤変換の文脈復元とノイズ選別：音声認識特有の同音異義語・音韻類似の誤変換や、多言語発話・英語に混じるヒンディー語/ウルドゥー語等のコードスイッチング・言い直しは、削除して曖昧な一般論に逃げるのではなく、前後の会話テーマ・文脈から本来の自然な語句・用語へ復元して記述すること。一方、前後の文脈からも主語や意味が特定できない支離滅裂な認識ノイズ断片は無理に拾わず、文脈が明確な発言を優先すること。\n' +
       '3. 否定表現・役割分担の極性チェック：「〜しない・不要・対象外・見送り・削除する」「AではなくBが対応する」といった否定表現・除外条件・主語/役割分担の極性を出力前に必ず確認し、肯定と否定を逆転させたり、隣接する別話題と混同して誤った記載にしたりしないこと。\n' +
       '4. 原文のみ参照＆ヘッダ話者属性の無視：入力されるログは発話原文のみであり、各行のヘッダ `[HH:MM:SS] (言語)` は録音時刻と発話言語のみを示している（発言者の氏名・役職・立場などの属性情報は意図的に除外済み）。ヘッダの誤記や話者ラベルの違いについて言及・指摘することは禁止し、時間・言語・発言本文の文脈のみから要約すること。\n' +
-      '5. 出力形式：前置き（「以下がサマリーです」等）や締めの挨拶、最上位メタ見出し（「## 会話サマリー [...]」等）は書かず、指定構成の最初の見出し（例：「### ...」）から直接出力すること。\n\n';
+      '5. 出力形式：前置き（「以下がサマリーです」等）や締めの挨拶、最上位メタ見出し（「## 会話サマリー [...]」等）は書かず、指定構成の最初の見出し（例：「### ...」）から直接出力すること。';
 
-    const prompt =
-      roleIntro +
-      customThemeHint +
-      structureSection +
-      commonQualityRules +
-      `【会話ログ（時系列順・原文のみ・ヘッダ=時刻/言語のみ）】\n${transcriptText}`;
+    const systemInstruction = roleIntro + customThemeHint + structureSection + commonQualityRules;
+    const prompt = `【会話ログ（対象範囲: ${rangeLabel} / 時系列順・原文のみ・ヘッダ=時刻/言語のみ）】\n${transcriptText}`;
 
     const useNeon = isMinutesMode && minutesModel === 'neon';
     const targetModels = useNeon
@@ -4233,15 +5052,22 @@ class SummaryService {
     const targetCacheKey = useNeon
       ? 'summary-minutes-neon'
       : (isMinutesMode ? 'summary-minutes' : 'summary-live');
+    const targetThinkingLevel = isMinutesMode
+      ? DEFAULT_SETTINGS.SUMMARY_THINKING_LEVEL
+      : DEFAULT_SETTINGS.SUMMARY_LIVE_THINKING_LEVEL;
+    const effectiveServiceTier = (isMinutesMode && useFlex) ? 'flex' : 'standard';
 
     const res = await this.textClient.generateText({
       apiKey,
+      systemInstruction,
       prompt,
       models: targetModels,
       cacheKey: targetCacheKey,
-      thinkingLevel: DEFAULT_SETTINGS.SUMMARY_THINKING_LEVEL,
-      maxOutputTokens: 65536,
-      timeoutMs: 90000,
+      thinkingLevel: targetThinkingLevel,
+      maxOutputTokens: isMinutesMode ? 65536 : 8192,
+      timeoutMs: effectiveServiceTier === 'flex' ? 180000 : 90000,
+      disableCacheWrite: isMinutesMode,
+      serviceTier: effectiveServiceTier,
       logTag: 'Summary'
     });
 
@@ -4256,14 +5082,20 @@ class SummaryService {
     cleanedSummary = cleanedSummary.replace(/^#{1,2}\s*会話サマリー[^\r\n]*\r?\n+/i, '').trim();
 
     const modeTag = isMinutesMode ? '議事録用' : '進行中チェック';
-    const thinkInfo = res.thinkingLevel
-      ? ` [thinking:${res.thinkingLevel}${res.thoughtsTokenCount ? ` / ${res.thoughtsTokenCount}tok` : ''}]`
-      : '';
+    const metaParts = [];
+    if (res.thinkingLevel) {
+      metaParts.push(`thinking:${res.thinkingLevel}${res.thoughtsTokenCount ? ` / ${res.thoughtsTokenCount}tok` : ''}`);
+    }
+    if (res.serviceTier === 'flex') {
+      metaParts.push('Flex半額');
+    }
+    const thinkInfo = metaParts.length > 0 ? ` [${metaParts.join(' / ')}]` : '';
     this.log('success', `Gemini (${res.model}${thinkInfo}) サマリー生成完了 [${modeTag}] (${rangeLabel} / ${lineCount}件)`);
     return {
       summary: cleanedSummary,
       model: res.model,
-      thinkingLevel: res.thinkingLevel || null
+      thinkingLevel: res.thinkingLevel || null,
+      serviceTier: res.serviceTier || 'standard'
     };
   }
 }
@@ -4272,6 +5104,7 @@ class TranscriptChatService {
   constructor(geminiTextClient) {
     this.textClient = geminiTextClient;
     this.onLogCallback = null;
+    this._prefixState = null;
   }
 
   log(type, message) {
@@ -4280,13 +5113,36 @@ class TranscriptChatService {
     }
   }
 
+  resetPrefixCache() {
+    this._prefixState = null;
+  }
+
+  _canReusePrefix(prefix, { rangeKey, category, customPrompt, records, priorTurnCount, maxHistoryMessages }) {
+    if (!prefix) return false;
+    if (priorTurnCount === 0 || priorTurnCount > maxHistoryMessages) return false;
+    if (prefix.rangeKey !== rangeKey || prefix.category !== category || prefix.customPrompt !== customPrompt) {
+      return false;
+    }
+    if (!Array.isArray(records) || records.length < prefix.coveredRecordIds.length) {
+      return false;
+    }
+    for (let i = 0; i < prefix.coveredRecordIds.length; i++) {
+      const r = records[i];
+      if (!r || r.id !== prefix.coveredRecordIds[i]) return false;
+      if (String(r.originalText || '').trim() !== prefix.coveredOriginalSnapshots[i]) return false;
+    }
+    return true;
+  }
+
   async ask({
     question,
     chatHistory = [],
     records = [],
     rangeLabel = 'セッション全体',
+    rangeKey = 'all',
     category = 'Common',
     customPrompt = '',
+    thinkingLevel = DEFAULT_SETTINGS.CHAT_THINKING_LEVEL,
     apiKey,
     signal = null
   }) {
@@ -4300,13 +5156,12 @@ class TranscriptChatService {
     }
 
     const MAX_INPUT_CHARS = DEFAULT_SETTINGS.CHAT_MAX_INPUT_CHARS || 120000;
-    const { text: transcriptText, lineCount } = buildTranscriptContextBlock(records, {
-      maxChars: MAX_INPUT_CHARS,
-      includeTranslation: true
-    });
+    const validRecords = Array.isArray(records)
+      ? records.filter((r) => r && String(r.originalText || '').trim())
+      : [];
 
-    if (!Array.isArray(records) || records.length === 0 || lineCount === 0) {
-      throw new Error('チャットで参照できる確定翻訳がまだありません。録音・発話が確定してから質問してください。');
+    if (validRecords.length === 0) {
+      throw new Error('チャットで参照できる確定発話がまだありません。録音・発話が確定してから質問してください。');
     }
 
     let domainHint = '対象分野: 一般ビジネス会話・商談・国際打ち合わせ。固有名詞・専門用語・数値条件は正確に扱ってください。';
@@ -4316,48 +5171,114 @@ class TranscriptChatService {
       domainHint = `対象分野: 海事・シップリサイクル / 安全衛生監査 (${category})。専門用語や条約・規則の略称（HKC, EU-SRR, IHM, SRFP, SOC, HSE等）および数値条件を正確に扱ってください。`;
     }
 
-    const customThemeHint = String(customPrompt || '').trim()
-      ? `\n【会話の背景・テーマ補足情報】\n${String(customPrompt).trim()}\n`
+    const cleanCustomPrompt = String(customPrompt || '').trim();
+    const customThemeHint = cleanCustomPrompt
+      ? `\n【会話の背景・テーマ補足情報】\n${cleanCustomPrompt}\n`
       : '';
 
+    // プレフィックスキャッシュ最適化: systemInstruction は発話件数や動的ログを含まない完全静的テキストに固定
     const systemInstruction =
       'あなたは会議・商談・打ち合わせの進行をリアルタイムで支援する優秀な AI 参謀／コミュニケーション分析アシスタントです。\n' +
       `${domainHint}\n` +
-      `提供された確定翻訳タイムライン（対象範囲: ${rangeLabel}）を精読し、ユーザーの質問（論点のすり替わり検証、意図や誤解の分析、軌道修正の対応策・切り返しフレーズの提案など）に的確に回答してください。\n` +
+      'ユーザーメッセージ内に提供される会話タイムライン（原文のみ・時系列順、および以降の追加発言差分）を精読し、ユーザーの質問（論点のすり替わり検証、意図や誤解の分析、軌道修正の対応策・切り返しフレーズの提案など）に的確に回答してください。\n' +
       customThemeHint +
       '\n【厳守ルール】\n' +
       '1. **事実厳守＆タイムスタンプ根拠明示**: 話の転換点・すり替わり・誤解のきっかけ・懸念点を指摘する際は、必ずタイムライン中の該当発言時刻を **`[HH:MM:SS]`** 形式（角括弧付き）で明示して要旨を引用すること。ログに存在しない発言や事実は推測・創作しないこと。\n' +
       '2. **ASR誤変換の文脈復元 ＆ 否定・役割極性チェック**: 音声認識の同音異義語・音韻類似の誤変換は文脈から本来の語句を復元して理解し、「実施しない・不要・対象外」「AではなくB」等の否定・除外条件・主語/役割極性を絶対に逆転させないこと。\n' +
       '3. **ヘッダ情報（時刻と言語のみ）＆発言者属性の無視**: 各発話ヘッダ `[HH:MM:SS] (言語)` は発話時刻と使用言語のみを示し、発言者の属性・役職・名前は意図的に除外している。ヘッダ情報から発言者属性を推測したり、ヘッダの誤記・話者名の不一致について言及したりしてはならない。タイムライン上の特定・引用は必ず `[HH:MM:SS]` の時刻のみで行うこと。\n' +
       '4. **実戦的な軌道修正・対応提案**: 誤解・論点ズレ・前提のすり替わりが確認された場合は、①ズレの内容ときっかけ発言（`[HH:MM:SS]`）、②相手の前提・意図の読み解き、③角を立てずに軌道修正する具体策とそのまま口頭で使えるフレーズ案（多言語会議なら必要に応じ相手言語フレーズも併記）を構造化して提案すること。\n' +
-      '5. **簡潔・スキャン性**: 会議中でも素早く読めるよう、日本語で Markdown 見出し（`###`）と箇条書き（`-` / `1.`）を使って簡潔・明瞭に回答すること。\n\n' +
-      `【確定翻訳タイムライン（時系列順・対象範囲: ${rangeLabel} / ${lineCount}件）】\n${transcriptText}`;
+      '5. **簡潔・スキャン性**: 会議中でも素早く読めるよう、日本語で Markdown 見出し（`###`）と箇条書き（`-` / `1.`）を使って簡潔・明瞭に回答すること。';
 
     const maxHistoryMessages = (DEFAULT_SETTINGS.CHAT_MAX_HISTORY_TURNS || 10) * 2;
-    const recentTurns = Array.isArray(chatHistory)
-      ? chatHistory
-          .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string' && m.text.trim())
-          .slice(-maxHistoryMessages)
+    const filteredHistory = Array.isArray(chatHistory)
+      ? chatHistory.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string' && m.text.trim())
       : [];
+    const recentTurns = filteredHistory.slice(-maxHistoryMessages);
+
+    const reusePrefix = this._canReusePrefix(this._prefixState, {
+      rangeKey,
+      category,
+      customPrompt: cleanCustomPrompt,
+      records: validRecords,
+      priorTurnCount: filteredHistory.length,
+      maxHistoryMessages
+    });
+
+    let activePrefix;
+    let currentTurnDeltaBlock = '';
+    if (reusePrefix) {
+      activePrefix = this._prefixState;
+      const deltaRecords = validRecords.slice(activePrefix.coveredRecordIds.length);
+      if (deltaRecords.length > 0) {
+        const { text: deltaText } = buildTranscriptContextBlock(deltaRecords, {
+          maxChars: Math.floor(MAX_INPUT_CHARS / 2),
+          includeTranslation: false
+        });
+        if (deltaText) {
+          currentTurnDeltaBlock = `【追加発言差分（前回参照以降の新しい発話・原文のみ）】\n${deltaText}\n\n`;
+        }
+      }
+    } else {
+      const { text: baseTranscriptText, lineCount } = buildTranscriptContextBlock(validRecords, {
+        maxChars: MAX_INPUT_CHARS,
+        includeTranslation: false
+      });
+      if (lineCount === 0) {
+        throw new Error('チャットで参照できる確定発話がまだありません。');
+      }
+      activePrefix = {
+        rangeKey,
+        rangeLabel,
+        category,
+        customPrompt: cleanCustomPrompt,
+        baseTranscriptText,
+        coveredRecordIds: validRecords.map((r) => r.id),
+        coveredOriginalSnapshots: validRecords.map((r) => String(r.originalText || '').trim()),
+        turnDeltaBlocks: {}
+      };
+    }
+
+    const baseHeaderBlock =
+      `【会話タイムライン基準ログ（時系列順・原文のみ・対象範囲: ${activePrefix.rangeLabel}）】\n` +
+      `${activePrefix.baseTranscriptText}\n\n`;
 
     const contents = [];
+    let userTurnIdx = 0;
     for (const m of recentTurns) {
       const mappedRole = m.role === 'assistant' ? 'model' : 'user';
-      const trimmedText = m.text.trim();
+      let turnText = m.text.trim();
       if (contents.length === 0 && mappedRole === 'model') {
         continue;
       }
+      if (mappedRole === 'user') {
+        if (userTurnIdx === 0) {
+          turnText = `${baseHeaderBlock}【ユーザー質問】\n${turnText}`;
+        } else if (reusePrefix && activePrefix.turnDeltaBlocks[userTurnIdx]) {
+          turnText = `${activePrefix.turnDeltaBlocks[userTurnIdx]}【ユーザー質問】\n${turnText}`;
+        }
+        userTurnIdx += 1;
+      }
       if (contents.length > 0 && contents[contents.length - 1].role === mappedRole) {
-        contents[contents.length - 1].parts[0].text += `\n\n${trimmedText}`;
+        contents[contents.length - 1].parts[0].text += `\n\n${turnText}`;
       } else {
-        contents.push({ role: mappedRole, parts: [{ text: trimmedText }] });
+        contents.push({ role: mappedRole, parts: [{ text: turnText }] });
       }
     }
+
+    const currentTurnIdx = userTurnIdx;
+    const formattedCurrentQuestion = currentTurnIdx === 0
+      ? `${baseHeaderBlock}【ユーザー質問】\n${cleanQuestion}`
+      : (currentTurnDeltaBlock ? `${currentTurnDeltaBlock}【ユーザー質問】\n${cleanQuestion}` : cleanQuestion);
+
     if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
-      contents[contents.length - 1].parts[0].text += `\n\n${cleanQuestion}`;
+      contents[contents.length - 1].parts[0].text += `\n\n${formattedCurrentQuestion}`;
     } else {
-      contents.push({ role: 'user', parts: [{ text: cleanQuestion }] });
+      contents.push({ role: 'user', parts: [{ text: formattedCurrentQuestion }] });
     }
+
+    const safeThinkingLevel = ['low', 'medium', 'high', 'xhigh'].includes(thinkingLevel)
+      ? thinkingLevel
+      : DEFAULT_SETTINGS.CHAT_THINKING_LEVEL;
 
     const res = await this.textClient.generateText({
       apiKey,
@@ -4365,22 +5286,47 @@ class TranscriptChatService {
       contents,
       models: DEFAULT_SETTINGS.GEMINI_CHAT_MODELS,
       cacheKey: 'chat',
-      thinkingLevel: DEFAULT_SETTINGS.CHAT_THINKING_LEVEL,
+      thinkingLevel: safeThinkingLevel,
       maxOutputTokens: 65536,
       timeoutMs: 150000,
       logTag: 'Chat',
       signal
     });
 
+    if (signal && signal.aborted) {
+      const abortErr = new Error('リクエストがキャンセルされました。');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    // 成功時のみプレフィックスキャッシュ状態を確定・更新（失敗・キャンセル時に状態を汚さない）
+    const nextDeltaBlocks = { ...(activePrefix.turnDeltaBlocks || {}) };
+    if (currentTurnIdx > 0 && currentTurnDeltaBlock) {
+      nextDeltaBlocks[currentTurnIdx] = currentTurnDeltaBlock;
+    }
+    this._prefixState = {
+      ...activePrefix,
+      coveredRecordIds: validRecords.map((r) => r.id),
+      coveredOriginalSnapshots: validRecords.map((r) => String(r.originalText || '').trim()),
+      turnDeltaBlocks: nextDeltaBlocks
+    };
+
+    const cachedTok = res.usage?.cachedTokens || 0;
+    const inTok = res.usage?.inputTokens || 0;
+    const cacheNote = cachedTok > 0 && inTok > 0
+      ? ` / キャッシュヒット ${Math.round((cachedTok / inTok) * 100)}% (${cachedTok}tok)`
+      : '';
     const thinkInfo = res.thinkingLevel
       ? ` [thinking:${res.thinkingLevel}${res.thoughtsTokenCount ? ` / ${res.thoughtsTokenCount}tok` : ''}]`
       : '';
-    this.log('success', `Gemini (${res.model}${thinkInfo}) チャット応答完了 (${rangeLabel} / ${lineCount}件参照)`);
+    this.log('success', `Gemini (${res.model}${thinkInfo}) チャット応答完了 (${rangeLabel} / ${validRecords.length}件参照${cacheNote})`);
     return {
       answer: res.text.trim(),
       model: res.model,
       thinkingLevel: res.thinkingLevel || null,
-      recordCount: lineCount
+      recordCount: validRecords.length,
+      cachedTokens: cachedTok,
+      inputTokens: inTok
     };
   }
 }
@@ -5022,8 +5968,12 @@ class App {
     this.audioService = new AudioCaptureService();
     this.webSpeechService = new WebSpeechService();
     this.geminiClient = new GeminiLiveClient();
+    this.usageTracker = new UsageCostTracker();
+    this.usageTracker.onChangeCallback = (stats) => this._renderUsageCostPanel(stats);
+
     this.geminiTextClient = new GeminiTextClient();
     this.geminiTextClient.onLogCallback = (type, msg) => this.log(type, msg);
+    this.geminiTextClient.onUsageCallback = (usageInfo) => this.usageTracker.recordTextUsage(usageInfo);
 
     this.utteranceBuffer = new LongFormUtteranceBuffer({
       onFlush: (chunk, langCode) => this._handleFinalSpeech(chunk, langCode),
@@ -5059,15 +6009,17 @@ class App {
     this.isSavingSummaryDocs = false;
     this.summaryBodyCollapsed = false;
 
-    // v3.3.0+ UX & v3.4.0/v3.5.0 Summary & AI Chat state
+    // v3.3.0+ UX & v3.9.0 Summary & AI Chat state
     this.summaryMode = 'live-check';
-    this.minutesModel = 'hydrogen';
+    this.minutesModel = 'helium';
+    this.minutesUseFlex = false;
     this.minutesTemplates = [];
     this.activeMinutesTemplateId = '';
     this.minutesCustomPrompt = '';
     this.minutesPromptOpen = false;
     this.aiAssistTab = 'summary';
     this.chatRange = 'all';
+    this.chatThinkingLevel = DEFAULT_SETTINGS.CHAT_THINKING_LEVEL;
     this.chatHistory = [];
     this.isChatting = false;
     this._chatEpoch = 0;
@@ -5113,7 +6065,7 @@ class App {
     }, 15000);
     this.log(
       'info',
-      `初期化完了 (v${APP_VERSION})。日本語清書・AIチャット相談・Gemini 4 サマリー (進行中チェック/議事録用: Hydrogen [Neon切替可]・全サマリーMD/Docs独立出力)・85+多言語対応が有効です。`
+      `初期化完了 (v${APP_VERSION})。Gemini Helium 標準化・Flash-Lite 進行中チェック・プレフィックスキャッシュ＆Flex半額対応・Live 120秒無音対策・推定APIコスト可視化が有効です。`
     );
   }
 
@@ -5129,7 +6081,7 @@ class App {
     while (this.elDiagLog.childElementCount > DEFAULT_SETTINGS.MAX_LOG_LINES) {
       this.elDiagLog.removeChild(this.elDiagLog.firstElementChild);
     }
-    this.elDiagLogContainer.scrollTop = this.elDiagLogContainer.scrollHeight;
+    this.elDiagLog.scrollTop = this.elDiagLog.scrollHeight;
   }
 
   _initElements() {
@@ -5211,6 +6163,9 @@ class App {
     this.elDiagToggleIcon = byId('diag-toggle-icon');
     this.elDiagLogContainer = byId('diag-log-container');
     this.elDiagLog = byId('diag-log');
+    this.elUsageCostSummary = byId('usage-cost-summary');
+    this.elUsageCostBreakdown = byId('usage-cost-breakdown');
+    this.elBtnResetUsageStats = byId('btn-reset-usage-stats');
 
     this.elTranscriptList = byId('transcript-list');
     this.elEmptyState = byId('empty-state');
@@ -5245,6 +6200,7 @@ class App {
     this.elInputSummaryCustomMin = byId('input-summary-custom-min');
     this.elMinutesControlsInline = byId('minutes-controls-inline');
     this.elSelectMinutesModel = byId('select-minutes-model');
+    this.elCheckMinutesFlex = byId('check-minutes-flex');
     this.elSelectMinutesTemplate = byId('select-minutes-template');
     this.elBtnToggleMinutesPrompt = byId('btn-toggle-minutes-prompt');
     this.elMinutesPromptPanel = byId('minutes-prompt-panel');
@@ -5273,12 +6229,14 @@ class App {
     this.elSummaryResultBody = byId('summary-result-body');
     this.elSummaryContent = byId('summary-content');
 
-    // v3.5.0 AI Assist Tabs & Chat UI
+    // v3.5.0+ AI Assist Tabs & Chat UI
     this.elBtnAiTabSummary = byId('btn-ai-tab-summary');
     this.elBtnAiTabChat = byId('btn-ai-tab-chat');
     this.elChatCountBadge = byId('chat-count-badge');
     this.elAiPanelSummary = byId('ai-panel-summary');
     this.elAiPanelChat = byId('ai-panel-chat');
+    this.elChatModelBadge = byId('chat-model-badge');
+    this.elSelectChatThinking = byId('select-chat-thinking');
     this.elSelectChatRange = byId('select-chat-range');
     this.elChatTargetPreview = byId('chat-target-preview');
     this.elBtnClearChat = byId('btn-clear-chat');
@@ -5388,15 +6346,30 @@ class App {
 
     this.chunkMode = ConfigManager.get(K.CHUNK_MODE, 'long');
 
-    const savedCtxWin = parseInt(ConfigManager.get(K.CONTEXT_WINDOW, '6'), 10);
-    this.contextWindow = isNaN(savedCtxWin) ? 6 : savedCtxWin;
+    const rawSavedCtxWin = ConfigManager.get(K.CONTEXT_WINDOW, '');
+    if (ConfigManager.get(K.CONTEXT_WINDOW_MIGRATED_V390, '') !== 'true') {
+      if (!rawSavedCtxWin || rawSavedCtxWin === '6') {
+        this.contextWindow = DEFAULT_SETTINGS.DEFAULT_CONTEXT_WINDOW;
+        ConfigManager.set(K.CONTEXT_WINDOW, String(this.contextWindow));
+      } else {
+        const parsedCtx = parseInt(rawSavedCtxWin, 10);
+        this.contextWindow = isNaN(parsedCtx) ? DEFAULT_SETTINGS.DEFAULT_CONTEXT_WINDOW : parsedCtx;
+      }
+      ConfigManager.set(K.CONTEXT_WINDOW_MIGRATED_V390, 'true');
+    } else {
+      const savedCtxWin = parseInt(rawSavedCtxWin || String(DEFAULT_SETTINGS.DEFAULT_CONTEXT_WINDOW), 10);
+      this.contextWindow = isNaN(savedCtxWin) ? DEFAULT_SETTINGS.DEFAULT_CONTEXT_WINDOW : savedCtxWin;
+    }
 
     this.translationCustomPrompt = ConfigManager.get(K.TRANSLATION_CUSTOM_PROMPT, '');
     this.promptPanelOpen = ConfigManager.get(K.TRANSLATION_PROMPT_OPEN, 'false') === 'true';
     this.advancedPanelOpen = ConfigManager.get(K.ADVANCED_OPEN, 'false') === 'true';
 
     this.summaryMode = ConfigManager.get(K.SUMMARY_MODE, 'live-check') === 'minutes' ? 'minutes' : 'live-check';
-    this.minutesModel = 'hydrogen';
+    // 誤爆コスト防止のため非永続（リロード時は必ず Helium / Flex OFF / Chat medium へ戻す）
+    this.minutesModel = 'helium';
+    this.minutesUseFlex = false;
+    this.chatThinkingLevel = DEFAULT_SETTINGS.CHAT_THINKING_LEVEL;
     this.minutesPromptOpen = ConfigManager.get(K.MINUTES_PROMPT_OPEN, 'false') === 'true';
 
     let loadedTemplates = null;
@@ -5520,6 +6493,7 @@ class App {
     this._syncOnboardingUI();
 
     this.audioService.setGain(this.gain);
+    this.audioService.vad.setDigitalSource(this.audioSource === 'display');
     this.audioService.setVadMode(this.vadMode);
     this.audioService.setDeviceId(this.micDeviceId);
     this.geminiClient.updateRecognitionSettings({
@@ -5527,7 +6501,8 @@ class App {
       recognitionProfile: this.recognitionProfile,
       partnerLang: this.partnerLang,
       customLangs: this.customLangs,
-      systemInstruction: this.systemInstruction
+      systemInstruction: this.systemInstruction,
+      customVocabulary: this._getActiveCustomVocabulary()
     });
     this.webSpeechService.updateSettings({
       direction: this.direction,
@@ -5559,6 +6534,7 @@ class App {
       this.elInputMinutesPrompt.value = this.minutesCustomPrompt;
     }
     if (this.elSelectMinutesModel) this.elSelectMinutesModel.value = this.minutesModel;
+    if (this.elCheckMinutesFlex) this.elCheckMinutesFlex.checked = this.minutesUseFlex;
     if (this.elSelectSummaryRange) this.elSelectSummaryRange.value = this.summaryRange;
     if (this.elInputSummaryCustomMin) this.elInputSummaryCustomMin.value = String(this.summaryCustomMin);
     this._syncSummaryModeUI();
@@ -5570,9 +6546,12 @@ class App {
     const savedChatRange = ConfigManager.get(K.CHAT_RANGE, 'all');
     this.chatRange = ['all', '15', '5'].includes(savedChatRange) ? savedChatRange : 'all';
     if (this.elSelectChatRange) this.elSelectChatRange.value = this.chatRange;
+    if (this.elSelectChatThinking) this.elSelectChatThinking.value = this.chatThinkingLevel;
+    this._syncChatModelBadge();
     this._syncAiAssistTabUI();
     this._renderChatMessages();
     this._updateChatTargetPreview();
+    this._renderUsageCostPanel();
   }
 
   // ---- Modular Event Binding ----
@@ -5616,6 +6595,9 @@ class App {
     this.elSelectAudioSource?.addEventListener('change', (e) => {
       this.audioSource = e.target.value;
       ConfigManager.set(K.AUDIO_SOURCE, this.audioSource);
+      if (!this.isRecording) {
+        this.audioService.vad.setDigitalSource(this.audioSource === 'display');
+      }
       this.log('info', `音源切り替え: ${this.audioSource === 'display' ? '🖥️ タブ・PC音声 (イヤホン再生音)' : '🎤 マイク入力'}`);
       this._updateUIState();
       if (this.isRecording) {
@@ -5683,7 +6665,7 @@ class App {
 
     this.elSelectContextWindow?.addEventListener('change', (e) => {
       const val = parseInt(e.target.value, 10);
-      this.contextWindow = isNaN(val) ? 6 : val;
+      this.contextWindow = isNaN(val) ? DEFAULT_SETTINGS.DEFAULT_CONTEXT_WINDOW : val;
       ConfigManager.set(K.CONTEXT_WINDOW, String(this.contextWindow));
       this._updateAdvancedSummaryBadge();
       this.log('info', `翻訳時の前文脈参照件数を変更: ${this.contextWindow === 0 ? 'なし (独立翻訳)' : `直近${this.contextWindow}件`}`);
@@ -5698,6 +6680,7 @@ class App {
     this.elSelectCategory?.addEventListener('change', (e) => {
       this.category = e.target.value;
       ConfigManager.set(K.CATEGORY, this.category);
+      this.geminiClient.updateRecognitionSettings({ customVocabulary: this._getActiveCustomVocabulary() });
       this._updateAdvancedSummaryBadge();
       this.log('info', `分野変更: ${this.category}`);
     });
@@ -5748,6 +6731,7 @@ class App {
       if (this.elSavedSummaryDocBanner) this.elSavedSummaryDocBanner.style.display = 'none';
       this._syncSummaryExportUI();
       this.chatHistory = [];
+      this.chatService.resetPrefixCache();
       this._chatLoadingText = '';
       this._elChatLoadingBody = null;
       if (this._chatHighlightTimer) {
@@ -5809,6 +6793,16 @@ class App {
       if (this.elDiagToggleIcon) {
         this.elDiagToggleIcon.textContent = willShow ? '▲ 非表示' : '▼ 表示';
       }
+      if (willShow) {
+        this._renderUsageCostPanel();
+        if (this.elDiagLog) this.elDiagLog.scrollTop = this.elDiagLog.scrollHeight;
+      }
+    });
+
+    this.elBtnResetUsageStats?.addEventListener('click', () => {
+      this.usageTracker.reset(true);
+      this.log('info', '今セッションのトークン消費・推定APIコスト集計をリセットしました。');
+      this.showToast('トークン・推定APIコスト集計をリセットしました。', 'info');
     });
   }
 
@@ -5827,11 +6821,16 @@ class App {
       this._updatePromptStatusBadge();
     });
 
+    this.elInputTranslationPrompt?.addEventListener('change', () => {
+      this.geminiClient.updateRecognitionSettings({ customVocabulary: this._getActiveCustomVocabulary() });
+    });
+
     this.elBtnClearTranslationPrompt?.addEventListener('click', () => {
       this.translationCustomPrompt = '';
       if (this.elInputTranslationPrompt) this.elInputTranslationPrompt.value = '';
       ConfigManager.set(K.TRANSLATION_CUSTOM_PROMPT, '');
       this._updatePromptStatusBadge();
+      this.geminiClient.updateRecognitionSettings({ customVocabulary: this._getActiveCustomVocabulary() });
       this.log('info', '翻訳プロンプト追記をクリアしました（標準プロンプトのみに戻りました）。');
       this.showToast('追記プロンプトをクリアしました。', 'info');
     });
@@ -5848,6 +6847,7 @@ class App {
         }
         ConfigManager.set(K.TRANSLATION_CUSTOM_PROMPT, presetText);
         this._updatePromptStatusBadge();
+        this.geminiClient.updateRecognitionSettings({ customVocabulary: this._getActiveCustomVocabulary() });
         this.log('info', `翻訳プロンプトプリセット適用: ${presetKey}`);
         this.showToast('翻訳ニュアンスのプリセットを反映しました（自由に編集・追記できます）。', 'success');
       });
@@ -5870,10 +6870,21 @@ class App {
     this.elBtnSummaryModeMinutes?.addEventListener('click', () => switchSummaryMode('minutes'));
 
     this.elSelectMinutesModel?.addEventListener('change', (e) => {
-      this.minutesModel = e.target.value === 'neon' ? 'neon' : 'hydrogen';
-      const label = this.minutesModel === 'neon' ? 'Gemini 4 Neon (高精度・高単価 / 今回のみ)' : 'Gemini 4 Hydrogen (標準・低コスト)';
+      this.minutesModel = e.target.value === 'neon' ? 'neon' : 'helium';
+      const label = this.minutesModel === 'neon' ? 'Gemini 4 Neon (高精度・高単価 / 今回のみ)' : 'Gemini Helium (標準・最新/低コスト)';
       this.log('info', `議事録用サマリーモデル変更: ${label}`);
       this.showToast(`議事録用モデルを「${label}」に設定しました。`, 'info');
+    });
+
+    this.elCheckMinutesFlex?.addEventListener('change', (e) => {
+      this.minutesUseFlex = Boolean(e.target.checked);
+      this.log('info', `議事録用サマリー Flex半額モード: ${this.minutesUseFlex ? 'ON (50% OFF / 混雑時は自動標準フォールバック)' : 'OFF (標準)'}`);
+      this.showToast(
+        this.minutesUseFlex
+          ? '議事録用サマリーを Flex半額 (50% OFF) に設定しました（応答に数十秒〜数分かかる場合があります）。'
+          : '議事録用サマリーを標準速度に戻しました。',
+        'info'
+      );
     });
 
     this.elSelectMinutesTemplate?.addEventListener('change', (e) => {
@@ -6039,7 +7050,8 @@ class App {
       this.geminiClient.updateRecognitionSettings({
         recognitionProfile: this.recognitionProfile,
         customLangs: this.customLangs,
-        systemInstruction: this.systemInstruction
+        systemInstruction: this.systemInstruction,
+        customVocabulary: this._getActiveCustomVocabulary()
       });
       this.webSpeechService.updateSettings({ recognitionProfile: this.recognitionProfile });
       this.utteranceBuffer.setConfig({ recognitionProfile: this.recognitionProfile });
@@ -6334,11 +7346,81 @@ class App {
       this.utteranceBuffer.pushInterim(text);
     };
     this.geminiClient.onFinalCallback = (rawFinalText, langCode) => {
+      this.usageTracker.recordLiveOutputText(this.geminiClient.modelName || this.liveModel, rawFinalText);
       this.utteranceBuffer.pushFinal(rawFinalText, langCode, { fromWebSpeech: false });
     };
     this.geminiClient.onTurnCompleteCallback = () => {
       this.utteranceBuffer.markTurnComplete();
     };
+    this.geminiClient.onAudioDispatchedCallback = (modelName, durationMs) => {
+      this.usageTracker.recordLiveAudioMs(modelName || this.liveModel, durationMs);
+    };
+    this.geminiClient.onDormantStateCallback = (isDormant) => {
+      if (!this.isRecording || this.isPaused) return;
+      if (isDormant) {
+        this._updateVadBadge({ state: 'dormant', savedPct: this.audioService.vad.getSavedPercent() });
+      } else {
+        this._updateStatus('recording');
+        this._updateVadBadge({
+          state: this.vadMode === 'off' ? 'off' : 'speaking',
+          savedPct: this.audioService.vad.getSavedPercent()
+        });
+      }
+    };
+  }
+
+  _getActiveCustomVocabulary() {
+    return buildCustomVocabulary({
+      category: this.category,
+      customPrompt: this.translationCustomPrompt,
+      systemInstruction: this.systemInstruction
+    });
+  }
+
+  _syncChatModelBadge() {
+    if (!this.elChatModelBadge) return;
+    const level = this.chatThinkingLevel || DEFAULT_SETTINGS.CHAT_THINKING_LEVEL;
+    this.elChatModelBadge.textContent = `🧠 Gemini Helium [${level}]`;
+  }
+
+  _formatTokensCompact(count) {
+    const n = Number(count) || 0;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+    return String(Math.round(n));
+  }
+
+  _renderUsageCostPanel(summaryOverride = null) {
+    if (!this.elUsageCostSummary && !this.elUsageCostBreakdown) return;
+    if (this.elDiagLogContainer && this.elDiagLogContainer.style.display === 'none') return;
+    const stats = summaryOverride || this.usageTracker.getSummary();
+    if (this.elUsageCostSummary) {
+      const usdStr = `$${stats.totalUsd.toFixed(4)}`;
+      const jpyStr = stats.totalJpy >= 10 ? Math.round(stats.totalJpy) : stats.totalJpy.toFixed(1);
+      const cacheStr = stats.cacheHitPct !== null
+        ? `${stats.cacheHitPct}% (${this._formatTokensCompact(stats.totalCachedTokens)}tok)`
+        : '—';
+      this.elUsageCostSummary.textContent = `💰 今セッション推定APIコスト: ${usdStr} (約${jpyStr}円) ｜ キャッシュヒット: ${cacheStr}`;
+    }
+    if (this.elUsageCostBreakdown) {
+      if (!stats.models || stats.models.length === 0) {
+        this.elUsageCostBreakdown.textContent = 'APIリクエスト実行後にモデル別のトークン消費・推定料金（参考値）を表示します。';
+        return;
+      }
+      this.elUsageCostBreakdown.innerHTML = '';
+      for (const m of stats.models) {
+        const chip = document.createElement('span');
+        chip.className = 'usage-cost-chip';
+        const jpy = m.costJpy >= 10 ? `${Math.round(m.costJpy)}円` : `${m.costJpy.toFixed(1)}円`;
+        const flexPart = m.flexRequests > 0 ? ` Flex:${m.flexRequests}` : '';
+        const cachePart = m.cachedTokens > 0 ? ` Cache:${this._formatTokensCompact(m.cachedTokens)}` : '';
+        const detail = m.audioSeconds > 0
+          ? `音声${Math.round(m.audioSeconds)}秒 / 出${this._formatTokensCompact(m.outputTokens)}`
+          : `入${this._formatTokensCompact(m.inputTokens)} / 出${this._formatTokensCompact(m.outputTokens)}${cachePart}${flexPart}`;
+        chip.textContent = `${m.model}: ${detail} ($${m.costUsd.toFixed(4)} / 約${jpy})`;
+        this.elUsageCostBreakdown.appendChild(chip);
+      }
+    }
   }
 
   // ---- UI Sync Helpers ----
@@ -6426,7 +7508,7 @@ class App {
     if (!this.elAdvancedSummaryBadge) return;
     const catMap = { Common: '全般', Casual: '雑談', HKC: 'HKC', 'EU-SRR': 'EU-SRR', HSE: 'HSE', IHM: 'IHM' };
     const chunkMap = { long: '4秒', 'extra-long': '6秒', balanced: '2.2秒' };
-    const vadMap = { auto: 'VAD自動', sensitive: 'VAD敏感', strong: 'VAD強', off: 'VAD切' };
+    const vadMap = { auto: 'VAD自動', eco: 'VAD省コスト', sensitive: 'VAD敏感', strong: 'VAD強', off: 'VAD切' };
     const catLabel = catMap[this.category] || this.category;
     const chunkLabel = chunkMap[this.chunkMode] || this.chunkMode;
     const ctxLabel = Number(this.contextWindow) > 0 ? `文脈${this.contextWindow}` : '文脈切';
@@ -6670,6 +7752,7 @@ class App {
     this.records = merged.records;
     this.summaryHistory = merged.summaryHistory;
     this.chatHistory = Array.isArray(merged.chatHistory) ? merged.chatHistory : [];
+    this.chatService.resetPrefixCache();
     if (!this.summaryDocId && merged.summaryDocId) {
       this.summaryDocId = merged.summaryDocId;
     }
@@ -7143,12 +8226,22 @@ class App {
     if (this.elSummaryResultCard) this.elSummaryResultCard.style.display = 'flex';
     if (this.elSummaryResultBody) this.elSummaryResultBody.style.display = 'block';
     if (this.elBtnToggleSummaryBody) this.elBtnToggleSummaryBody.textContent = '▲ 折りたたむ';
+    const isMinutesMode = effectiveMode === 'minutes';
+    const summaryModelLabel = isMinutesMode
+      ? (this.minutesModel === 'neon' ? 'Gemini 4 Neon' : 'Gemini Helium')
+      : 'Gemini 3.5 Flash-Lite';
+    const summaryThinkLabel = isMinutesMode
+      ? DEFAULT_SETTINGS.SUMMARY_THINKING_LEVEL
+      : DEFAULT_SETTINGS.SUMMARY_LIVE_THINKING_LEVEL;
+    const flexLabel = (isMinutesMode && this.minutesUseFlex) ? ' / Flex半額' : '';
+    const loadingDesc = `${summaryModelLabel} [${summaryThinkLabel}${flexLabel}]`;
+
     if (this.elSummaryMetaBadge) {
       this.elSummaryMetaBadge.textContent = `${modeIcon}${modeLabel} · ${spec.label} (${records.length}件${pendingText ? '+進行中' : ''}) を推論中...`;
     }
     if (this.elSummaryContent) {
       this.elSummaryContent.className = 'summary-content is-loading';
-      this.elSummaryContent.textContent = `⏳ [${modeLabel}] ${spec.label}の会話を Gemini 4 (推論レベル: medium) で分析しています...`;
+      this.elSummaryContent.textContent = `⏳ [${modeLabel}] ${spec.label}の会話を ${loadingDesc} で分析しています...`;
     }
 
     let elapsedSec = 0;
@@ -7158,7 +8251,7 @@ class App {
         this.elBtnGenerateSummary.textContent = `⏳ 生成中 (${elapsedSec}秒)...`;
       }
       if (this.elSummaryContent && this.isSummarizing) {
-        this.elSummaryContent.textContent = `⏳ [${modeLabel}] ${spec.label}の会話を Gemini 4 (推論レベル: medium) で分析しています... (${elapsedSec}秒経過)`;
+        this.elSummaryContent.textContent = `⏳ [${modeLabel}] ${spec.label}の会話を ${loadingDesc} で分析しています... (${elapsedSec}秒経過)`;
       }
     }, 1000);
 
@@ -7181,7 +8274,7 @@ class App {
       ? (this.minutesTemplates.find((t) => t.id === this.activeMinutesTemplateId)?.name || 'カスタム')
       : '';
 
-    this.log('info', `会話サマリー生成開始 [${modeLabel}] (範囲: ${spec.label}, 対象: ${records.length}件${pendingText ? '+認識中1件' : ''})`);
+    this.log('info', `会話サマリー生成開始 [${modeLabel}] (範囲: ${spec.label}, 対象: ${records.length}件${pendingText ? '+認識中1件' : ''}, 想定: ${loadingDesc})`);
 
     try {
       const result = await this.summaryService.generateSummary({
@@ -7193,6 +8286,7 @@ class App {
         summaryMode: effectiveMode,
         minutesModel: this.minutesModel,
         minutesPrompt: this.minutesCustomPrompt,
+        useFlex: isMinutesMode && this.minutesUseFlex,
         apiKey: this.apiKey
       });
 
@@ -7217,7 +8311,8 @@ class App {
         category: this.category,
         markdown: result.summary,
         model: result.model || '',
-        thinkingLevel: result.thinkingLevel || ''
+        thinkingLevel: result.thinkingLevel || '',
+        serviceTier: result.serviceTier || 'standard'
       };
 
       this.summaryHistory.unshift(entry);
@@ -7278,8 +8373,10 @@ class App {
     if (this.elSummaryMetaBadge) {
       const modeIcon = entry.mode === 'minutes' ? '📋' : '⚡';
       const modePart = entry.modeLabel ? `${modeIcon}${entry.modeLabel} · ` : '';
+      const isFlex = entry.serviceTier === 'flex';
+      const metaTags = [entry.thinkingLevel, isFlex ? 'Flex半額' : ''].filter(Boolean).join(' / ');
       const modelPart = entry.model
-        ? ` · ${entry.model}${entry.thinkingLevel ? ` [${entry.thinkingLevel}]` : ''}`
+        ? ` · ${entry.model}${metaTags ? ` [${metaTags}]` : ''}`
         : '';
       this.elSummaryMetaBadge.textContent = `${modePart}${entry.rangeLabel} (${entry.timeSpan} / ${entry.count}件${entry.hasPending ? '+進行中' : ''})${modelPart}`;
     }
@@ -7389,14 +8486,17 @@ class App {
 
   _collectRecordsForChat(nowMs = Date.now(), overrideRange = null) {
     const spec = this._getChatRangeSpec(overrideRange);
-    const finalized = this.getFinalizedRecords();
+    // AIチャットは原文のみ参照（includeTranslation: false）のため、再翻訳中カードでも欠落せずプレフィックスキャッシュを維持する
+    const valid = Array.isArray(this.records)
+      ? this.records.filter((r) => r && String(r.originalText || '').trim())
+      : [];
     const matchedRecords = spec.mode === 'all'
-      ? finalized
-      : finalized.filter((r) => this._getRecordTimestampMs(r) >= nowMs - spec.minutes * 60 * 1000);
+      ? valid
+      : valid.filter((r) => this._getRecordTimestampMs(r) >= nowMs - spec.minutes * 60 * 1000);
     return {
       spec,
       records: matchedRecords,
-      totalFinalized: finalized.length
+      totalFinalized: valid.length
     };
   }
 
@@ -7486,7 +8586,8 @@ class App {
       loadingEl.className = 'chat-msg chat-msg-assistant chat-msg-loading';
       const headEl = document.createElement('div');
       headEl.className = 'chat-msg-head';
-      headEl.innerHTML = '<div class="chat-msg-meta"><span class="chat-msg-role">🤖 AIアシスタント</span><span class="chat-msg-model">gemini-4-hydrogen [xhigh]</span></div>';
+      const activeThink = this._escapeHTML(this.chatThinkingLevel || DEFAULT_SETTINGS.CHAT_THINKING_LEVEL);
+      headEl.innerHTML = `<div class="chat-msg-meta"><span class="chat-msg-role">🤖 AIアシスタント</span><span class="chat-msg-model">gemini-helium [${activeThink}]</span></div>`;
       const bodyEl = document.createElement('div');
       bodyEl.className = 'chat-msg-body';
       bodyEl.textContent = this._chatLoadingText;
@@ -7614,7 +8715,7 @@ class App {
       const hint = totalFinalized > 0
         ? `（セッション全体には確定発話が ${totalFinalized} 件あります。参照範囲を「セッション全体」へ切り替えてお試しください）`
         : '';
-      this.showToast(`${spec.label}以内にチャットで参照できる確定翻訳がありません${hint}`, 'warning');
+      this.showToast(`${spec.label}以内にチャットで参照できる確定発話がありません${hint}`, 'warning');
       return null;
     }
 
@@ -7644,7 +8745,8 @@ class App {
     const chatAbortController = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     this._chatAbortController = chatAbortController;
     this.isChatting = true;
-    this._chatLoadingText = '⏳ Gemini 4 Hydrogen [xhigh] で分析中 (0秒)...';
+    const activeThinkLevel = this.chatThinkingLevel || DEFAULT_SETTINGS.CHAT_THINKING_LEVEL;
+    this._chatLoadingText = `⏳ Gemini Helium [${activeThinkLevel}] で分析中 (0秒)...`;
     if (this.elBtnSendChat) {
       this.elBtnSendChat.disabled = true;
       this.elBtnSendChat.textContent = '分析中...';
@@ -7659,14 +8761,14 @@ class App {
     const progressTimer = setInterval(() => {
       if (startSessionEpoch !== this._sessionEpoch || startChatEpoch !== this._chatEpoch) return;
       elapsedSec += 1;
-      this._chatLoadingText = `⏳ Gemini 4 Hydrogen [xhigh] で分析中 (${elapsedSec}秒)...`;
+      this._chatLoadingText = `⏳ Gemini Helium [${activeThinkLevel}] で分析中 (${elapsedSec}秒)...`;
       if (this._elChatLoadingBody && this.isChatting) {
         this._elChatLoadingBody.textContent = this._chatLoadingText;
       }
     }, 1000);
     this._chatLoadingTimer = progressTimer;
 
-    this.log('info', `AIチャット相談送信 (参照範囲: ${spec.label} / ${records.length}件)`);
+    this.log('info', `AIチャット相談送信 (参照範囲: ${spec.label} / ${records.length}件 / 推論: ${activeThinkLevel})`);
 
     try {
       const result = await this.chatService.ask({
@@ -7674,8 +8776,10 @@ class App {
         chatHistory: priorHistory,
         records,
         rangeLabel: spec.label,
+        rangeKey: this.chatRange,
         category: this.category,
         customPrompt: this.translationCustomPrompt,
+        thinkingLevel: activeThinkLevel,
         apiKey: this.apiKey,
         signal: chatAbortController ? chatAbortController.signal : null
       });
@@ -7751,10 +8855,28 @@ class App {
     this.elBtnAiTabSummary?.addEventListener('click', () => this._switchAiAssistTab('summary'));
     this.elBtnAiTabChat?.addEventListener('click', () => this._switchAiAssistTab('chat', { focusChatInput: true }));
 
+    this.elSelectChatThinking?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      this.chatThinkingLevel = ['low', 'medium', 'high', 'xhigh'].includes(val)
+        ? val
+        : DEFAULT_SETTINGS.CHAT_THINKING_LEVEL;
+      this._syncChatModelBadge();
+      const labelMap = {
+        low: 'low (最速・最安)',
+        medium: 'medium (標準・推奨)',
+        high: 'high (精査)',
+        xhigh: 'xhigh (深掘り・高コスト / 今回のみ)'
+      };
+      const label = labelMap[this.chatThinkingLevel] || this.chatThinkingLevel;
+      this.log('info', `AIチャット推論レベル変更: ${label}`);
+      this.showToast(`AIチャット推論レベルを「${label}」に設定しました。`, 'info');
+    });
+
     this.elSelectChatRange?.addEventListener('change', (e) => {
       const val = e.target.value;
       this.chatRange = ['all', '15', '5'].includes(val) ? val : 'all';
       ConfigManager.set(K.CHAT_RANGE, this.chatRange);
+      this.chatService.resetPrefixCache();
       this._updateChatTargetPreview();
       const spec = this._getChatRangeSpec();
       this.log('info', `AIチャット参照範囲変更: ${spec.label}`);
@@ -7801,6 +8923,7 @@ class App {
         this.elBtnSendChat.textContent = '送信';
       }
       this.chatHistory = [];
+      this.chatService.resetPrefixCache();
       this._chatLoadingText = '';
       this._elChatLoadingBody = null;
       this._renderChatMessages();
@@ -7891,7 +9014,8 @@ class App {
           await this.geminiClient.connect(this.apiKey, this.direction, this.liveModel, this.systemInstruction, {
             recognitionProfile: this.recognitionProfile,
             partnerLang: this.partnerLang,
-            customLangs: this.customLangs
+            customLangs: this.customLangs,
+            customVocabulary: this._getActiveCustomVocabulary()
           });
           liveSocketConnected = true;
 
@@ -8074,29 +9198,62 @@ class App {
     if (!this.isRecording) return;
 
     if (this.isPaused) {
-      if (this.activeEngine === 'gemini-live') this.audioService.resume();
-      else if (this.activeEngine === 'web-speech') this.webSpeechService.resume();
-
       this.isPaused = false;
       this.elLivePreview.style.display = 'flex';
+      if (this.activeEngine === 'gemini-live') {
+        this.audioService.resume();
+        this._updateStatus('reconnecting', '再開再接続中...');
+        this.geminiClient.resumeSession()
+          .then(() => {
+            if (this.isRecording && !this.isPaused) {
+              this._updateStatus('recording');
+              this._updateVadBadge({
+                state: this.vadMode === 'off' ? 'off' : (this.audioService.vad.isSpeaking ? 'speaking' : 'silent'),
+                savedPct: this.audioService.vad.getSavedPercent()
+              });
+            }
+          })
+          .catch((err) => {
+            if (err?.paused || !this.isRecording || this.isPaused) return;
+            this.log('warn', `一時停止からの再接続失敗 (${err.message})。自動リトライへ移行します...`);
+            const errCode = err.closeCode || 1006;
+            if (this.geminiClient._isNonRetryableCloseCode(errCode)) {
+              this.showToast(`再接続に失敗しました (Code: ${errCode})。録音を停止します。`, 'error');
+              this.stopRecording();
+            } else {
+              this.geminiClient._startAutoReconnectLoop(errCode, err.message);
+            }
+          });
+      } else if (this.activeEngine === 'web-speech') {
+        this.webSpeechService.resume();
+        this._updateStatus('recording');
+      }
+
       this.utteranceBuffer._notifyDisplay();
-      this._updateStatus('recording');
       this.showToast('翻訳を再開しました。', 'info');
     } else {
-      if (this.activeEngine === 'gemini-live') this.audioService.pause();
-      else if (this.activeEngine === 'web-speech') this.webSpeechService.pause();
+      const isLiveEngine = this.activeEngine === 'gemini-live';
+      if (isLiveEngine) {
+        this.audioService.pause();
+        this.geminiClient.pauseSession();
+      } else if (this.activeEngine === 'web-speech') {
+        this.webSpeechService.pause();
+      }
 
       if (this.utteranceBuffer.hasPendingText()) {
         this.utteranceBuffer.flushAll('pause-recording');
       }
       this.isPaused = true;
       this._updateMeter(0, false);
-      if (this.activeEngine === 'gemini-live') {
+      if (isLiveEngine) {
         this._updateVadBadge({ state: 'paused', savedPct: this.audioService.vad.getSavedPercent() });
       }
       this.utteranceBuffer._notifyDisplay();
       this._updateStatus('paused');
-      this.showToast('翻訳を一時停止しました。', 'warning');
+      this.showToast(
+        isLiveEngine ? '翻訳を一時停止しました（Live接続を一時クローズ）。' : '翻訳を一時停止しました。',
+        'warning'
+      );
     }
     this._updateRecTimerDisplay();
     this._updateUIState();
@@ -8117,17 +9274,30 @@ class App {
 
   _updateVadBadge({ state, savedPct = 0 } = {}) {
     if (!this.elLiveVadBadge) return;
+    // Live API スリープ待機中は定期的な VAD silent 更新でバッジを上書きしない (H1)
+    let effectiveState = state;
+    if (
+      effectiveState === 'silent' &&
+      this.activeEngine === 'gemini-live' &&
+      this.geminiClient?._idleDormant &&
+      !this.isPaused
+    ) {
+      effectiveState = 'dormant';
+    }
     const savedStr = savedPct > 0 ? ` (-${savedPct}%)` : '';
-    if (state === 'webspeech') {
+    if (effectiveState === 'webspeech') {
       this.elLiveVadBadge.textContent = '🌐 ブラウザVAD';
       this.elLiveVadBadge.className = 'tag vad-badge vad-off';
-    } else if (state === 'off') {
+    } else if (effectiveState === 'off') {
       this.elLiveVadBadge.textContent = '📡 常時送信';
       this.elLiveVadBadge.className = 'tag vad-badge vad-off';
-    } else if (state === 'paused') {
+    } else if (effectiveState === 'paused') {
       this.elLiveVadBadge.textContent = `⏸️ VAD一時停止${savedStr}`;
       this.elLiveVadBadge.className = 'tag vad-badge vad-paused';
-    } else if (state === 'speaking') {
+    } else if (effectiveState === 'dormant') {
+      this.elLiveVadBadge.textContent = `😴 待機スリープ${savedStr}`;
+      this.elLiveVadBadge.className = 'tag vad-badge vad-silent';
+    } else if (effectiveState === 'speaking') {
       this.elLiveVadBadge.textContent = `🎙️ 発話送信中${savedStr}`;
       this.elLiveVadBadge.className = 'tag vad-badge vad-speaking';
     } else {
@@ -8843,7 +10013,7 @@ class App {
       if (result?.legacyFallback) {
         this.log(
           'warn',
-          'デプロイ済みのGAS Web Appが旧バージョンのため、後方互換モードでサマリー一覧を別Googleドキュメントに書き込みました（最新の code.gs v3.8.0 へ更新すると見出し・ヘッダ付きで整形されます）。'
+          'デプロイ済みのGAS Web Appが旧バージョンのため、後方互換モードでサマリー一覧を別Googleドキュメントに書き込みました（最新の code.gs v3.9.0 へ更新すると見出し・ヘッダ付きで整形されます）。'
         );
       }
 
@@ -9056,7 +10226,7 @@ class App {
     }
     if (this.category && this.category !== DEFAULT_SETTINGS.DEFAULT_CATEGORY) compact.c = this.category;
     if (this.chunkMode && this.chunkMode !== 'long') compact.cm = this.chunkMode;
-    if (this.contextWindow !== undefined && Number(this.contextWindow) !== 6) compact.cw = Number(this.contextWindow);
+    if (this.contextWindow !== undefined && Number(this.contextWindow) !== DEFAULT_SETTINGS.DEFAULT_CONTEXT_WINDOW) compact.cw = Number(this.contextWindow);
     if (this.summaryMode && this.summaryMode !== 'live-check') compact.smo = this.summaryMode;
     if (this.summaryRange && this.summaryRange !== '5') compact.sr = this.summaryRange;
     if (this.summaryRange === 'custom' && this.summaryCustomMin && Number(this.summaryCustomMin) !== 5) {
@@ -9167,7 +10337,8 @@ class App {
         ConfigManager.set(K.CUSTOM_LANGS, c.cl || DEFAULT_SETTINGS.DEFAULT_CUSTOM_LANGS.join(','));
         ConfigManager.set(K.CATEGORY, c.c || DEFAULT_SETTINGS.DEFAULT_CATEGORY);
         ConfigManager.set(K.CHUNK_MODE, c.cm || 'long');
-        ConfigManager.set(K.CONTEXT_WINDOW, String(c.cw !== undefined ? c.cw : 6));
+        ConfigManager.set(K.CONTEXT_WINDOW, String(c.cw !== undefined ? c.cw : DEFAULT_SETTINGS.DEFAULT_CONTEXT_WINDOW));
+        ConfigManager.set(K.CONTEXT_WINDOW_MIGRATED_V390, 'true');
         ConfigManager.set(K.SUMMARY_MODE, c.smo === 'minutes' ? 'minutes' : 'live-check');
         ConfigManager.set(K.SUMMARY_RANGE, c.sr || '5');
         ConfigManager.set(K.SUMMARY_CUSTOM_MIN, String(c.sm !== undefined ? c.sm : 5));
@@ -9219,7 +10390,10 @@ class App {
           if (config[field]) ConfigManager.set(storageKey, String(config[field]));
         }
         if (config.liveModel) ConfigManager.set(K.LIVE_MODEL_MIGRATED_V380, 'true');
-        if (config.contextWindow !== undefined) ConfigManager.set(K.CONTEXT_WINDOW, String(config.contextWindow));
+        if (config.contextWindow !== undefined) {
+          ConfigManager.set(K.CONTEXT_WINDOW, String(config.contextWindow));
+          ConfigManager.set(K.CONTEXT_WINDOW_MIGRATED_V390, 'true');
+        }
         if (config.summaryCustomMin !== undefined) ConfigManager.set(K.SUMMARY_CUSTOM_MIN, String(config.summaryCustomMin));
         if (config.translationCustomPrompt !== undefined) ConfigManager.set(K.TRANSLATION_CUSTOM_PROMPT, String(config.translationCustomPrompt));
         if (config.autoSave !== undefined) ConfigManager.set(K.AUTO_SAVE, String(config.autoSave));

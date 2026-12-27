@@ -1,6 +1,6 @@
 /**
  * code.gs - Google Apps Script Backend for Gemini Live Multilingual Transcriber
- * Version: 3.8.0 (Gemini Transcribe Live 1 Default + Separate Multi-Summary Docs Export + Multilingual Backend)
+ * Version: 3.9.0 (Gemini Helium + API Cost/Cache Optimization + Live 120s Inactivity Resilience + Separate Multi-Summary Docs Export)
  * 
  * 主な機能:
  * 1. doPost(e): 翻訳ログ保存 (action: 'save' / 'saveToGoogleDoc') および 多言語バックアップ翻訳 (action: 'translate')
@@ -160,7 +160,7 @@ function doPost(e) {
         spreadsheetId: config.SPREADSHEET_ID,
         authRequired: !!(config.SECRET_TOKEN && config.SECRET_TOKEN.trim() !== ''),
         authPassed: true,
-        version: '3.8.0',
+        version: '3.9.0',
         timestamp: new Date().toISOString()
       });
     } else {
@@ -184,7 +184,7 @@ function doGet(e) {
   return createJsonResponse({
     status: 'ok',
     service: 'Multilingual Transcriber Backend',
-    version: '3.8.0',
+    version: '3.9.0',
     outputFolderId: config.OUTPUT_FOLDER_ID,
     spreadsheetId: config.SPREADSHEET_ID,
     authEnabled: !!(config.SECRET_TOKEN && config.SECRET_TOKEN.trim() !== ''),

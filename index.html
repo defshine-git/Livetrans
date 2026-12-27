@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>Multilingual Transcriber - 多言語音声認識・文脈翻訳システム</title>
   <meta name="description" content="Gemini Live API (日英最優先＋ヒンディー/ウルドゥー雑談補足・85+多言語自動認識) および Web Speech API に対応した音声認識・長文文脈翻訳・任意範囲サマリーWebアプリ">
-  <link rel="stylesheet" href="style.css?v=3.8.0">
+  <link rel="stylesheet" href="style.css?v=3.9.0">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚓</text></svg>">
 </head>
 <body>
@@ -178,8 +178,8 @@
               <div class="control-group context-group">
                 <label for="select-context-window" class="control-label">文脈:</label>
                 <select id="select-context-window" class="select-input" title="翻訳時に参照する直前の会話履歴件数（前の文脈を踏まえた翻訳）">
-                  <option value="6" selected>直近6件 (推奨)</option>
-                  <option value="3">直近3件 (軽め)</option>
+                  <option value="3" selected>直近3件 (推奨・省コスト)</option>
+                  <option value="6">直近6件 (長文脈)</option>
                   <option value="10">直近10件 (長会議向け)</option>
                   <option value="0">なし (独立翻訳)</option>
                 </select>
@@ -199,6 +199,7 @@
                 <label for="select-vad-mode" class="control-label">VAD:</label>
                 <select id="select-vad-mode" class="select-input" title="音声区間検出（プリロール＋余韻保持＋適応ノイズ追従で翻訳精度を維持しながら無音送信を削減）">
                   <option value="auto" selected>自動 (標準 / 推奨)</option>
+                  <option value="eco">省コスト (厳密無音カット)</option>
                   <option value="sensitive">敏感 (小声・遠距離)</option>
                   <option value="strong">強め (騒音現場向け)</option>
                   <option value="off">OFF (常時送信)</option>
@@ -290,7 +291,7 @@
             aria-selected="false"
             aria-controls="ai-panel-chat"
             data-ai-tab="chat"
-            title="確定翻訳タイムラインを使ってAIに相談・軌道修正案を確認 (Alt+C)"
+            title="タイムラインの発話をもとにAIに相談・軌道修正案を確認 (Alt+C)"
           >💬 AIチャット相談 <span id="chat-count-badge" class="badge-count chat-tab-badge" style="display: none;">0</span></button>
         </div>
 
@@ -300,8 +301,8 @@
             <div class="summary-bar-left">
               <span class="summary-bar-title">📝 会話サマリー</span>
               <div id="summary-mode-toggle" class="summary-mode-toggle" role="group" aria-label="サマリーモード切替">
-                <button type="button" id="btn-summary-mode-check" class="summary-mode-btn is-active" data-summary-mode="live-check" title="打ち合わせ進行中に聞き漏らしや誤解がないか Gemini 4 Hydrogen (medium) で迅速にチェックします">⚡ 進行中チェック</button>
-                <button type="button" id="btn-summary-mode-minutes" class="summary-mode-btn" data-summary-mode="minutes" title="打ち合わせ後の振り返り・議事録用サマリーを作成します（標準: Gemini 4 Hydrogen / 切替で Neon も選択可）">📋 議事録用</button>
+                <button type="button" id="btn-summary-mode-check" class="summary-mode-btn is-active" data-summary-mode="live-check" title="打ち合わせ進行中に聞き漏らしや誤解がないか Gemini 3.5 Flash-Lite (low) で高速・低コストにチェックします">⚡ 進行中チェック</button>
+                <button type="button" id="btn-summary-mode-minutes" class="summary-mode-btn" data-summary-mode="minutes" title="打ち合わせ後の振り返り・議事録用サマリーを作成します（標準: Gemini Helium / 切替で Neon・Flex半額も選択可）">📋 議事録用</button>
               </div>
               <div class="summary-range-group">
                 <label for="select-summary-range" class="control-label">対象範囲:</label>
@@ -321,10 +322,14 @@
                 </span>
               </div>
               <div id="minutes-controls-inline" class="minutes-controls-inline" style="display: none;">
-                <select id="select-minutes-model" class="select-input select-sm" title="議事録用サマリーのAIモデル（標準は低コストな Hydrogen、重要な会議のみ Neon を選択）">
-                  <option value="hydrogen" selected>Hydrogen (標準・低コスト)</option>
+                <select id="select-minutes-model" class="select-input select-sm" title="議事録用サマリーのAIモデル（標準は最新・低コストな Helium、重要な会議のみ Neon を選択）">
+                  <option value="helium" selected>Helium (標準・最新/低コスト)</option>
                   <option value="neon">Neon (高精度・高単価)</option>
                 </select>
+                <label class="minutes-flex-toggle" title="Flex 推論（利用料金 50% OFF・応答に数十秒〜数分かかる場合あり。混雑・エラー時は自動で標準モードへフォールバック）">
+                  <input type="checkbox" id="check-minutes-flex">
+                  <span>💸 Flex半額</span>
+                </label>
                 <select id="select-minutes-template" class="select-input select-sm minutes-template-select" title="事前登録された議事録用プロンプトを選択"></select>
                 <button type="button" id="btn-toggle-minutes-prompt" class="btn btn-sm btn-outline" aria-expanded="false" title="議事録用プロンプトの手入力調整・事前登録管理を開く">✏️ プロンプト調整・登録</button>
               </div>
@@ -395,11 +400,18 @@
           <div class="chat-panel-head">
             <div class="chat-panel-head-left">
               <span class="chat-panel-title">💬 AIチャット相談（タイムライン分析・軌道修正アシスト）</span>
-              <span class="tag chat-model-badge" title="深い文脈分析と軌道修正提案のため Gemini 4 Hydrogen (推論レベル: xhigh) で応答します">🧠 Gemini 4 Hydrogen [xhigh]</span>
+              <span id="chat-model-badge" class="tag chat-model-badge" title="タイムライン分析と軌道修正提案を行うモデルと推論レベル（プレフィックスキャッシュ最適化済）">🧠 Gemini Helium [medium]</span>
             </div>
             <div class="chat-panel-head-right">
+              <label for="select-chat-thinking" class="control-label">推論:</label>
+              <select id="select-chat-thinking" class="select-input select-sm chat-thinking-select" title="AIチャットの推論レベル（既定 medium。今回のみ切替可能で、再読み込み時は標準に戻ります）">
+                <option value="low">low (最速・最安)</option>
+                <option value="medium" selected>medium (標準・推奨)</option>
+                <option value="high">high (精査)</option>
+                <option value="xhigh">xhigh (深掘り・高コスト)</option>
+              </select>
               <label for="select-chat-range" class="control-label">参照範囲:</label>
-              <select id="select-chat-range" class="select-input select-sm" title="チャットでAIが参照する確定翻訳タイムラインの範囲">
+              <select id="select-chat-range" class="select-input select-sm" title="チャットでAIが参照するタイムライン発話の範囲（原文のみ参照）">
                 <option value="all" selected>セッション全体 (既定)</option>
                 <option value="15">直近 15分</option>
                 <option value="5">直近 5分</option>
@@ -418,7 +430,7 @@
 
           <div id="chat-messages" class="chat-messages" aria-live="polite">
             <div id="chat-empty-state" class="chat-empty-state">
-              確定翻訳タイムラインの発言をもとに、AIへ自由に質問・相談できます。<br>
+              タイムラインの発話（原文）をもとに、AIへ自由に質問・相談できます。<br>
               例：「話が商品提案から購入前提の価格交渉・納期にすり替わってない？きっかけの発言と軌道修正の方法を教えて」<br>
               <small>※ チャット内容は内密なアシスト用メモとして扱われ、Googleドキュメントやファイル保存には含まれません。</small>
             </div>
@@ -514,12 +526,19 @@
       <!-- Diagnostic & Log Console -->
       <section class="diagnostic-section">
         <div class="diag-header" id="toggle-diag">
-          <span>🛠️ 動作ログ・通信診断</span>
+          <span>🛠️ 動作ログ・通信診断・推定APIコスト</span>
           <span id="diag-toggle-icon">▼ 表示</span>
         </div>
         <div id="diag-log-container" class="diag-log-box" style="display: none;">
+          <div id="usage-cost-panel" class="usage-cost-panel">
+            <div class="usage-cost-header">
+              <span id="usage-cost-summary" class="usage-cost-summary">💰 今セッション推定APIコスト: $0.0000 (約0円) ｜ キャッシュヒット: —</span>
+              <button type="button" id="btn-reset-usage-stats" class="usage-cost-reset-btn" title="今セッションのトークン・推定コスト集計をリセット">↺ リセット</button>
+            </div>
+            <div id="usage-cost-breakdown" class="usage-cost-breakdown">APIリクエスト実行後にモデル別のトークン消費・推定料金（参考値）を表示します。</div>
+          </div>
           <div id="diag-log" class="diag-log-content">
-            <div class="log-line log-info">[準備完了] アプリケーションが初期化されました (v3.8.0 - Gemini Transcribe Live 1 既定化・タブ音声共有エラー分離・翻訳フォールバック更新版)。</div>
+            <div class="log-line log-info">[準備完了] アプリケーションが初期化されました (v3.9.0 - Gemini Helium 標準化・APIコスト＆キャッシュ最適化・Live 120秒無音対策版)。</div>
           </div>
         </div>
       </section>
@@ -723,6 +742,6 @@
     <div id="toast-container" class="toast-container"></div>
   </div>
 
-  <script src="app.js?v=3.8.0"></script>
+  <script src="app.js?v=3.9.0"></script>
 </body>
 </html>
